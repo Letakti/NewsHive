@@ -1,4 +1,4 @@
-from aiogram import Router
+from aiogram import BaseMiddleware, Router
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -29,7 +29,12 @@ from keyboards import (
 )
 from config import ADMIN_IDS, NEWS_CATEGORIES
 from logger import logger  # Импортируем логер
-from storage.db import add_bot_group, get_user_sources_for_user, remove_bot_group
+from storage.db import (
+    add_bot_group,
+    get_user_sources_for_user,
+    remember_user,
+    remove_bot_group,
+)
 from formatters import format_digest_messages, format_news_batch
 from debug_panel import (
     check_auto_deliveries,
@@ -51,6 +56,35 @@ from aiogram.types import ChatMemberUpdated
 from urllib.parse import urlparse
 
 router = Router()
+
+
+class UserTrackingMiddleware(BaseMiddleware):
+    """Сохраняет пользователей, которые общаются с ботом в личке (для рассылок)."""
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user") or getattr(event, "from_user", None)
+        chat = getattr(event, "chat", None)
+        if chat is None:
+            message = getattr(event, "message", None)
+            chat = getattr(message, "chat", None)
+        if (
+            user is not None
+            and not getattr(user, "is_bot", False)
+            and getattr(chat, "type", None) == "private"
+        ):
+            try:
+                await remember_user(
+                    str(user.id),
+                    getattr(user, "username", "") or "",
+                    getattr(user, "full_name", "") or "",
+                )
+            except Exception as exc:
+                logger.error(f"Не удалось сохранить пользователя {getattr(user, 'id', '?')}: {exc}")
+        return await handler(event, data)
+
+
+router.message.middleware(UserTrackingMiddleware())
+router.callback_query.middleware(UserTrackingMiddleware())
 
 NEWS_BATCH_SIZE = 4
 news_sessions: dict[str, dict] = {}

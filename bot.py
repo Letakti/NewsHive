@@ -56,7 +56,7 @@ async def main():
         await bot.delete_webhook(drop_pending_updates=True)
 
         debug_panel_runner = await start_debug_web_panel(
-            lock_path=LOCK_PATH, bot_username=BOT_USERNAME
+            lock_path=LOCK_PATH, bot_username=BOT_USERNAME, bot=bot
         )
 
         asyncio.create_task(send_auto_news(bot))

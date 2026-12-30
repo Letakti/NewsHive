@@ -126,6 +126,27 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.get_sent_links("-1002"), {"https://example.com/1"})
         self.assertEqual(await db.get_sent_links("-1003"), set())
 
+    async def test_remember_user_and_get_all_user_ids(self) -> None:
+        await db.remember_user("42", "alice", "Alice A")
+        await db.remember_user("42", "alice_new", "Alice B")
+        await db.remember_user("-1001", "", "Group")
+        await db.remember_user("abc", "", "Invalid")
+        await db.remember_user("0", "", "Zero")
+        await db.update_preferences("7", max_items_per_push=2)
+        await db.update_preferences("-1002", max_items_per_push=2)
+        await db.add_user_source("8", "Feed", "https://example.com/rss")
+
+        self.assertEqual(await db.get_all_user_ids(), ["7", "8", "42"])
+
+        conn = sqlite3.connect(self._db_path)
+        try:
+            row = conn.execute(
+                "SELECT username, full_name FROM bot_users WHERE user_id = '42'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row, ("alice_new", "Alice B"))
+
     async def test_sent_news_stats(self) -> None:
         self.assertEqual(
             await db.get_sent_news_stats("-1001"),

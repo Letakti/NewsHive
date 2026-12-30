@@ -50,6 +50,15 @@ SCHEMA_STATEMENTS = (
         PRIMARY KEY (chat_id, link)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_users (
+        user_id TEXT PRIMARY KEY,
+        username TEXT,
+        full_name TEXT,
+        first_seen TIMESTAMP NOT NULL,
+        last_seen TIMESTAMP NOT NULL
+    )
+    """,
 )
 
 
@@ -364,6 +373,54 @@ async def get_sent_news_stats(chat_id: str) -> dict:
     if not row:
         return {"count": 0, "last_sent_at": None}
     return {"count": int(row[0] or 0), "last_sent_at": row[1]}
+
+
+def _is_positive_user_id(value) -> bool:
+    text = str(value)
+    return text.isdigit() and int(text) > 0
+
+
+async def remember_user(user_id: str, username: str = "", full_name: str = "") -> None:
+    if not _is_positive_user_id(user_id):
+        return
+    now = _utc_now()
+    await _execute_write(
+        """
+        INSERT INTO bot_users (user_id, username, full_name, first_seen, last_seen)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = excluded.username,
+            full_name = excluded.full_name,
+            last_seen = excluded.last_seen
+        """,
+        (str(user_id), username or "", full_name or "", now, now),
+    )
+
+
+async def get_all_user_ids() -> list[str]:
+    query = """
+        SELECT user_id FROM bot_users
+        UNION
+        SELECT user_id FROM user_preferences
+        UNION
+        SELECT user_id FROM user_sources
+    """
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return []
+    user_ids = {
+        str(row[0])
+        for row in rows
+        if row[0] is not None and _is_positive_user_id(row[0])
+    }
+    return sorted(user_ids, key=int)
 
 
 async def get_bot_group_ids() -> list[str]:

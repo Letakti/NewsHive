@@ -15,6 +15,41 @@ class FakeMessage:
         self.answers.append((text, kwargs))
 
 
+class UserTrackingMiddlewareTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_private_user_is_remembered(self) -> None:
+        middleware = handlers.UserTrackingMiddleware()
+        handler = AsyncMock(return_value="handled")
+        event = SimpleNamespace(chat=SimpleNamespace(type="private"))
+        data = {
+            "event_from_user": SimpleNamespace(
+                id=55, is_bot=False, username="tester", full_name="Test User"
+            )
+        }
+
+        with patch.object(handlers, "remember_user", AsyncMock()) as remember_mock:
+            result = await middleware(handler, event, data)
+
+        self.assertEqual(result, "handled")
+        remember_mock.assert_awaited_once_with("55", "tester", "Test User")
+        handler.assert_awaited_once_with(event, data)
+
+    async def test_group_and_bot_events_are_not_remembered(self) -> None:
+        middleware = handlers.UserTrackingMiddleware()
+        handler = AsyncMock(return_value="ok")
+        bot_data = {
+            "event_from_user": SimpleNamespace(id=56, is_bot=True, username="bot", full_name="Bot")
+        }
+        group_data = {
+            "event_from_user": SimpleNamespace(id=57, is_bot=False, username="u", full_name="U")
+        }
+
+        with patch.object(handlers, "remember_user", AsyncMock()) as remember_mock:
+            await middleware(handler, SimpleNamespace(chat=SimpleNamespace(type="private")), bot_data)
+            await middleware(handler, SimpleNamespace(chat=SimpleNamespace(type="supergroup")), group_data)
+
+        remember_mock.assert_not_awaited()
+
+
 class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_top_command_sends_top_news(self) -> None:
         message = FakeMessage(text="/top")

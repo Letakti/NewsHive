@@ -23,19 +23,27 @@ from config import (
     NEWS_SOURCES,
 )
 from formatters import format_digest_messages, to_msk
+import broadcast
 from logger import logger
 import storage.db as db
 
 LOG_FILE = "bot.log"
 _STARTED_AT = time.time()
-_RUNTIME: dict[str, str | None] = {"lock_path": None, "bot_username": None}
+_RUNTIME: dict[str, object] = {"lock_path": None, "bot_username": None, "bot": None}
 
 
-def configure_debug_panel(*, lock_path: str | None = None, bot_username: str | None = None) -> None:
+def configure_debug_panel(
+    *,
+    lock_path: str | None = None,
+    bot_username: str | None = None,
+    bot=None,
+) -> None:
     if lock_path is not None:
         _RUNTIME["lock_path"] = lock_path
     if bot_username is not None:
         _RUNTIME["bot_username"] = bot_username
+    if bot is not None:
+        _RUNTIME["bot"] = bot
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +502,49 @@ async def _handle_api_auto(request: web.Request) -> web.Response:
     return web.json_response(await check_auto_deliveries())
 
 
+async def _read_json_object(request: web.Request) -> dict:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise broadcast.BroadcastValidationError("Некорректный JSON в запросе.")
+    if not isinstance(payload, dict):
+        raise broadcast.BroadcastValidationError("Ожидался JSON-объект.")
+    return payload
+
+
+async def _handle_api_broadcast_recipients(request: web.Request) -> web.Response:
+    return web.json_response(await broadcast.get_recipient_stats())
+
+
+async def _handle_api_broadcast_preview(request: web.Request) -> web.Response:
+    try:
+        payload = await _read_json_object(request)
+        _, html_text = broadcast.validate_broadcast_text(payload.get("text"))
+    except broadcast.BroadcastValidationError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response({"html": html_text})
+
+
+async def _handle_api_broadcast_send(request: web.Request) -> web.Response:
+    bot = _RUNTIME.get("bot")
+    if bot is None:
+        return web.json_response(
+            {"error": "Бот ещё не запущен — отправка недоступна."}, status=503
+        )
+    try:
+        payload = await _read_json_object(request)
+        audience = payload.get("audience")
+        text, _ = broadcast.validate_broadcast_text(payload.get("text"))
+        recipients = await broadcast.resolve_recipients(audience)
+    except broadcast.BroadcastValidationError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if not recipients:
+        label = "администраторов" if audience == "admins" else "известных пользователей"
+        return web.json_response({"error": f"Нет получателей ({label})."}, status=400)
+    result = await broadcast.send_broadcast(bot, text, audience)
+    return web.json_response(result)
+
+
 def create_debug_app() -> web.Application:
     app = web.Application(middlewares=[_auth_middleware])
     app.router.add_get("/", _handle_index)
@@ -502,11 +553,19 @@ def create_debug_app() -> web.Application:
     app.router.add_get("/api/db", _handle_api_db)
     app.router.add_get("/api/rss", _handle_api_rss)
     app.router.add_get("/api/auto", _handle_api_auto)
+    app.router.add_get("/api/broadcast/recipients", _handle_api_broadcast_recipients)
+    app.router.add_post("/api/broadcast/preview", _handle_api_broadcast_preview)
+    app.router.add_post("/api/broadcast/send", _handle_api_broadcast_send)
     return app
 
 
-async def start_debug_web_panel(*, lock_path: str | None = None, bot_username: str | None = None):
-    configure_debug_panel(lock_path=lock_path, bot_username=bot_username)
+async def start_debug_web_panel(
+    *,
+    lock_path: str | None = None,
+    bot_username: str | None = None,
+    bot=None,
+):
+    configure_debug_panel(lock_path=lock_path, bot_username=bot_username, bot=bot)
     if not DEBUG_PANEL_ENABLED:
         logger.info("Панель отладки отключена (DEBUG_PANEL_ENABLED=0).")
         return None
@@ -562,6 +621,14 @@ DEBUG_PAGE_HTML = """<!DOCTYPE html>
   .muted { color: #7f95a8; font-size: 12px; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
   .error-box { color: #f08a8a; font-size: 13px; }
+  textarea { width: 100%; box-sizing: border-box; background: #0c1218; color: #dbe4ee; border: 1px solid #2b3a48; border-radius: 7px; padding: 10px 12px; font: inherit; font-size: 14px; line-height: 1.45; resize: vertical; min-height: 150px; }
+  .toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .toolbar button { background: #2b3a48; padding: 5px 10px; font-size: 13px; }
+  .preview { background: #0c1218; border: 1px dashed #2b3a48; border-radius: 7px; padding: 12px 14px; min-height: 44px; white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.45; }
+  .preview a { color: #6cb6ff; }
+  .preview blockquote { margin: 0; padding-left: 10px; border-left: 3px solid #3d5a73; color: #b9c9d8; }
+  .preview code { background: #1b2733; border-radius: 4px; padding: 1px 4px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  .preview .empty { color: #7f95a8; }
 </style>
 </head>
 <body>
@@ -574,6 +641,31 @@ DEBUG_PAGE_HTML = """<!DOCTYPE html>
     <h2>Статус</h2>
     <div class="row"><button onclick="loadStatus()">Обновить статус</button></div>
     <div id="status" class="grid"></div>
+  </div>
+
+  <div class="card">
+    <h2>Рассылка сообщений</h2>
+    <div class="row">
+      <label><input type="radio" name="audience" value="all" checked> Всем пользователям (<span id="allCount">…</span>)</label>
+      <label><input type="radio" name="audience" value="admins"> Только админам (<span id="adminsCount">…</span>)</label>
+    </div>
+    <p class="muted" style="margin-top:0">Получатели — известные боту пользователи (кто запускал бота в личке, добавлял источники или сохранял настройки). Группы в рассылку не входят.</p>
+    <div class="toolbar">
+      <button type="button" class="secondary" onclick="applyFormat('bold')" title="Жирный"><b>Ж</b></button>
+      <button type="button" class="secondary" onclick="applyFormat('italic')" title="Курсив"><i>К</i></button>
+      <button type="button" class="secondary" onclick="applyFormat('code')" title="Моноширинный">&lt;/&gt;</button>
+      <button type="button" class="secondary" onclick="applyFormat('link')" title="Ссылка">🔗 Ссылка</button>
+      <button type="button" class="secondary" onclick="applyFormat('quote')" title="Цитата">❝ Цитата</button>
+      <span class="muted">**жирный** · *курсив* · `код` · [текст](https://...) · &gt; цитата</span>
+    </div>
+    <textarea id="broadcastText" maxlength="4096" placeholder="Текст сообщения…" oninput="onBroadcastInput()"></textarea>
+    <div class="row" style="margin-top:10px; margin-bottom:0">
+      <button id="sendBroadcastBtn" onclick="sendBroadcast()">📨 Отправить</button>
+      <span id="broadcastCounter" class="muted">0 / 4096</span>
+    </div>
+    <h3 style="font-size:14px; margin:16px 0 8px; color:#9fc4e6">Предпросмотр</h3>
+    <div id="broadcastPreview" class="preview"><span class="empty">Введите текст…</span></div>
+    <div id="broadcastResult"></div>
   </div>
 
   <div class="card">
@@ -634,6 +726,17 @@ async function getJson(path) {
   if (!res.ok) throw new Error('HTTP ' + res.status);
   return res.json();
 }
+async function postJson(path, body) {
+  const res = await fetch(apiUrl(path), {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
+}
 function showError(id, err) {
   document.getElementById(id).innerHTML = '<div class="error-box">Ошибка: ' + esc(err.message || err) + '</div>';
 }
@@ -657,6 +760,123 @@ async function loadStatus() {
     ).join('');
     document.getElementById('updated').textContent = 'обновлено ' + new Date().toLocaleTimeString();
   } catch (e) { showError('status', e); }
+}
+let broadcastPreviewTimer = null;
+let broadcastRecipients = {all: {count: 0}, admins: {count: 0}};
+async function loadRecipients() {
+  try {
+    const data = await getJson('/api/broadcast/recipients');
+    broadcastRecipients = data;
+    document.getElementById('allCount').textContent = data.all.count;
+    document.getElementById('adminsCount').textContent = data.admins.count;
+  } catch (e) {
+    document.getElementById('allCount').textContent = '?';
+    document.getElementById('adminsCount').textContent = '?';
+  }
+}
+function selectedAudience() {
+  const el = document.querySelector('input[name="audience"]:checked');
+  return el ? el.value : 'all';
+}
+function applyFormat(kind) {
+  const ta = document.getElementById('broadcastText');
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const value = ta.value;
+  const selected = value.slice(start, end);
+  let insert;
+  let selStart;
+  let selEnd;
+  if (kind === 'quote') {
+    const lineStart = start === 0 ? 0 : value.lastIndexOf('\\n', start - 1) + 1;
+    let lineEnd = value.indexOf('\\n', end);
+    if (lineEnd === -1) lineEnd = value.length;
+    const block = value.slice(lineStart, lineEnd) || 'Текст цитаты';
+    const quoted = block.split('\\n').map(line => '> ' + line).join('\\n');
+    ta.value = value.slice(0, lineStart) + quoted + value.slice(lineEnd);
+    ta.focus();
+    ta.setSelectionRange(lineStart, lineStart + quoted.length);
+    onBroadcastInput();
+    return;
+  }
+  if (kind === 'bold') {
+    const inner = selected || 'жирный текст';
+    insert = '**' + inner + '**';
+    selStart = start + 2;
+    selEnd = selStart + inner.length;
+  } else if (kind === 'italic') {
+    const inner = selected || 'курсив';
+    insert = '*' + inner + '*';
+    selStart = start + 1;
+    selEnd = selStart + inner.length;
+  } else if (kind === 'code') {
+    const inner = selected || 'код';
+    insert = '`' + inner + '`';
+    selStart = start + 1;
+    selEnd = selStart + inner.length;
+  } else {
+    const label = selected || 'текст ссылки';
+    const url = 'https://example.com';
+    insert = '[' + label + '](' + url + ')';
+    selStart = start + label.length + 2;
+    selEnd = selStart + url.length;
+  }
+  ta.value = value.slice(0, start) + insert + value.slice(end);
+  ta.focus();
+  ta.setSelectionRange(selStart, selEnd);
+  onBroadcastInput();
+}
+function onBroadcastInput() {
+  const ta = document.getElementById('broadcastText');
+  document.getElementById('broadcastCounter').textContent = ta.value.length + ' / 4096';
+  clearTimeout(broadcastPreviewTimer);
+  broadcastPreviewTimer = setTimeout(updateBroadcastPreview, 250);
+}
+async function updateBroadcastPreview() {
+  const ta = document.getElementById('broadcastText');
+  const preview = document.getElementById('broadcastPreview');
+  const text = ta.value;
+  if (!text.trim()) {
+    preview.innerHTML = '<span class="empty">Введите текст…</span>';
+    return;
+  }
+  try {
+    const data = await postJson('/api/broadcast/preview', {text: text});
+    preview.innerHTML = data.html || '<span class="empty">Пустое сообщение</span>';
+  } catch (e) {
+    preview.innerHTML = '<span class="bad">' + esc(e.message || e) + '</span>';
+  }
+}
+async function sendBroadcast() {
+  const ta = document.getElementById('broadcastText');
+  const text = ta.value;
+  const audience = selectedAudience();
+  const label = audience === 'admins' ? 'только админам' : 'всем известным пользователям';
+  const count = broadcastRecipients[audience] ? broadcastRecipients[audience].count : 0;
+  if (!text.trim()) { alert('Введите текст сообщения.'); return; }
+  if (!count) { alert('Нет получателей для выбранной аудитории.'); return; }
+  if (!confirm('Отправить сообщение ' + label + ' (' + count + ')?')) return;
+  const btn = document.getElementById('sendBroadcastBtn');
+  btn.disabled = true;
+  const resultEl = document.getElementById('broadcastResult');
+  resultEl.innerHTML = '<p class="muted">Отправляю…</p>';
+  try {
+    const data = await postJson('/api/broadcast/send', {text: text, audience: audience});
+    let out = '<p class="' + (data.failed ? 'bad' : 'ok') + '">Отправлено: ' + esc(data.sent) +
+      ' из ' + esc(data.total) + ', ошибок: ' + esc(data.failed) + '.</p>';
+    if (data.results && data.results.length) {
+      const failed = data.results.filter(r => !r.ok);
+      if (failed.length) {
+        out += '<table><thead><tr><th>Кому</th><th>Ошибка</th></tr></thead><tbody>' +
+          failed.map(r => '<tr><td>' + esc(r.chat_id) + '</td><td>' + esc(r.error || 'ошибка') + '</td></tr>').join('') +
+          '</tbody></table>';
+      }
+    }
+    resultEl.innerHTML = out;
+  } catch (e) {
+    resultEl.innerHTML = '<div class="error-box">Ошибка: ' + esc(e.message || e) + '</div>';
+  }
+  btn.disabled = false;
 }
 async function checkAuto() {
   const btn = document.getElementById('autoBtn');
@@ -784,6 +1004,7 @@ async function loadLogs() {
 }
 loadStatus();
 loadLogs();
+loadRecipients();
 setInterval(loadStatus, 5000);
 </script>
 </body>

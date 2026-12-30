@@ -12,3 +12,5 @@ bot.log
 bot.log
 
 newshive.db
+newshive.db-shm
+newshive.db-wal

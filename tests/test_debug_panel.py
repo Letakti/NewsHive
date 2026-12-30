@@ -51,6 +51,89 @@ class DebugWebPanelTestCase(unittest.IsolatedAsyncioTestCase):
         body = await response.text()
         self.assertIn("NewsHive", body)
         self.assertIn("Проверить авторассылки", body)
+        self.assertIn("Рассылка сообщений", body)
+        self.assertIn("Всем пользователям", body)
+        self.assertIn("Только админам", body)
+
+    async def test_api_broadcast_recipients(self) -> None:
+        with patch.object(debug_panel.broadcast, "ADMIN_IDS", {"100", "200"}):
+            response = await self.client.get("/api/broadcast/recipients")
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["all"], {"count": 1, "ids": ["100"]})
+        self.assertEqual(payload["admins"], {"count": 2, "ids": ["100", "200"]})
+
+    async def test_api_broadcast_preview(self) -> None:
+        response = await self.client.post(
+            "/api/broadcast/preview", json={"text": "**Привет** <мир>"}
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["html"], "<b>Привет</b> &lt;мир&gt;")
+
+        empty = await self.client.post("/api/broadcast/preview", json={"text": "   "})
+        self.assertEqual(empty.status, 400)
+        self.assertIn("текст", (await empty.json())["error"].lower())
+
+        bad_json = await self.client.post(
+            "/api/broadcast/preview",
+            data="not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(bad_json.status, 400)
+
+    async def test_api_broadcast_send_requires_running_bot(self) -> None:
+        with patch.dict(debug_panel._RUNTIME, {"bot": None}):
+            response = await self.client.post(
+                "/api/broadcast/send", json={"text": "Привет", "audience": "all"}
+            )
+        self.assertEqual(response.status, 503)
+        self.assertIn("Бот ещё не запущен", (await response.json())["error"])
+
+    async def test_api_broadcast_send_calls_bot(self) -> None:
+        fake_bot = AsyncMock()
+        with patch.dict(debug_panel._RUNTIME, {"bot": fake_bot}), \
+             patch.object(debug_panel.broadcast, "ADMIN_IDS", {"200"}):
+            response = await self.client.post(
+                "/api/broadcast/send", json={"text": "**Всем** привет", "audience": "all"}
+            )
+            admin_response = await self.client.post(
+                "/api/broadcast/send", json={"text": "Админ", "audience": "admins"}
+            )
+
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["sent"], 1)
+        self.assertEqual(payload["failed"], 0)
+        fake_bot.send_message.assert_any_await(
+            chat_id="100", text="<b>Всем</b> привет", parse_mode="HTML"
+        )
+        self.assertEqual(admin_response.status, 200)
+        fake_bot.send_message.assert_any_await(
+            chat_id="200", text="Админ", parse_mode="HTML"
+        )
+        self.assertEqual(fake_bot.send_message.await_count, 2)
+
+    async def test_api_broadcast_send_validation_errors(self) -> None:
+        fake_bot = AsyncMock()
+        with patch.dict(debug_panel._RUNTIME, {"bot": fake_bot}):
+            bad_audience = await self.client.post(
+                "/api/broadcast/send", json={"text": "Привет", "audience": "groups"}
+            )
+            empty_text = await self.client.post(
+                "/api/broadcast/send", json={"text": "", "audience": "all"}
+            )
+        self.assertEqual(bad_audience.status, 400)
+        self.assertEqual(empty_text.status, 400)
+        fake_bot.send_message.assert_not_awaited()
+
+        with patch.dict(debug_panel._RUNTIME, {"bot": fake_bot}), \
+             patch.object(debug_panel.broadcast, "ADMIN_IDS", set()):
+            no_recipients = await self.client.post(
+                "/api/broadcast/send", json={"text": "Привет", "audience": "admins"}
+            )
+        self.assertEqual(no_recipients.status, 400)
+        self.assertIn("Нет получателей", (await no_recipients.json())["error"])
 
     async def test_api_status(self) -> None:
         response = await self.client.get("/api/status")
