@@ -108,6 +108,24 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
         await db.remove_bot_group("-1001")
         self.assertEqual(await db.get_bot_group_ids(), ["-1002"])
 
+    async def test_sent_news_links_are_stored_per_chat(self) -> None:
+        self.assertEqual(await db.get_sent_links("-1001"), set())
+
+        await db.mark_links_sent("-1001", ["https://example.com/1", "https://example.com/2"])
+        await db.mark_links_sent("-1001", ["https://example.com/1", "https://example.com/3"])
+        await db.mark_links_sent("-1002", ["https://example.com/1"])
+
+        self.assertEqual(
+            await db.get_sent_links("-1001"),
+            {
+                "https://example.com/1",
+                "https://example.com/2",
+                "https://example.com/3",
+            },
+        )
+        self.assertEqual(await db.get_sent_links("-1002"), {"https://example.com/1"})
+        self.assertEqual(await db.get_sent_links("-1003"), set())
+
 
 if __name__ == "__main__":
     unittest.main()

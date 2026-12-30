@@ -18,14 +18,44 @@ class FakeMessage:
 class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_top_command_sends_top_news(self) -> None:
         message = FakeMessage(text="/top")
-        with patch.object(handlers, "get_top_news", AsyncMock(return_value=['1. <a href="https://e.com">X</a>'])):
+        items = [
+            {
+                "title": "Первый <заголовок>",
+                "link": "https://e.com/1?a=1&b=2",
+                "source": "Lenta.ru",
+                "summary": "ignored",
+                "published": None,
+            },
+            {
+                "title": "Второй",
+                "link": "https://e.com/2",
+                "source": "BBC",
+                "summary": "",
+                "published": None,
+            },
+        ]
+        with patch.object(handlers, "get_top_news", AsyncMock(return_value=items)):
             await handlers.top_news_command(message)
 
         self.assertEqual(len(message.answers), 1)
         text, kwargs = message.answers[0]
         self.assertIn("Главные новости", text)
-        self.assertIn("https://e.com", text)
+        self.assertIn("<b>Lenta.ru</b>", text)
+        self.assertIn("<b>BBC</b>", text)
+        self.assertIn("▪️ ", text)
+        self.assertIn('<a href="https://e.com/1?a=1&amp;b=2">Первый &lt;заголовок&gt;</a>', text)
+        self.assertNotIn("1. ", text)
+        self.assertNotIn("Первый <", text)
         self.assertEqual(kwargs["parse_mode"], "HTML")
+        self.assertTrue(kwargs["disable_web_page_preview"])
+
+    async def test_top_command_without_news_reports_empty(self) -> None:
+        message = FakeMessage(text="/top")
+        with patch.object(handlers, "get_top_news", AsyncMock(return_value=[])):
+            await handlers.top_news_command(message)
+
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("Нет свежих главных новостей", message.answers[0][0])
 
     async def test_unknown_message_gets_single_fallback_reply(self) -> None:
         message = FakeMessage(text="непонятный текст")
@@ -53,6 +83,63 @@ class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(message.answers), 1)
         self.assertIn("Некорректная ссылка", message.answers[0][0])
+
+    async def test_news_batch_groups_by_source_and_paginates(self) -> None:
+        handlers.news_sessions.clear()
+        message = FakeMessage(user_id=7)
+        items = [
+            {
+                "title": f"Новость {i}",
+                "link": f"https://e.com/{i}",
+                "source": "Lenta.ru" if i % 2 else "BBC",
+                "summary": f"Описание {i}",
+                "published": None,
+            }
+            for i in range(1, 6)
+        ]
+
+        await handlers._send_news_batch(message, "7", items, "📰 Lenta.ru", "source")
+
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("<b>Lenta.ru</b>", text)
+        self.assertIn("<b>BBC</b>", text)
+        self.assertEqual(text.count("▪️ "), 4)
+        self.assertNotIn("Новость 5", text)
+        self.assertNotIn("1. ", text)
+        self.assertTrue(kwargs["disable_web_page_preview"])
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+        labels = [button.text for row in kwargs["reply_markup"].inline_keyboard for button in row]
+        self.assertEqual(labels, ["Ещё", "Сменить источник", "Скрыть"])
+
+        session_id = next(iter(handlers.news_sessions))
+        edit_message = FakeMessage(user_id=7)
+        edit_message.edit_text = AsyncMock()
+        callback = FakeCallback(user_id=7, data=f"news:more:{session_id}:1", message=edit_message)
+        await handlers.handle_news_pagination(callback)
+
+        edit_message.edit_text.assert_awaited_once()
+        edit_text = edit_message.edit_text.await_args.args[0]
+        edit_kwargs = edit_message.edit_text.await_args.kwargs
+        self.assertIn("Новость 5", edit_text)
+        self.assertIn("▪️ ", edit_text)
+        self.assertTrue(edit_kwargs["disable_web_page_preview"])
+        page_labels = [
+            button.text for row in edit_kwargs["reply_markup"].inline_keyboard for button in row
+        ]
+        self.assertEqual(page_labels, ["Сменить источник", "Скрыть"])
+        callback.answer.assert_awaited_once_with()
+        handlers.news_sessions.clear()
+
+    async def test_hide_auto_news_deletes_message(self) -> None:
+        message = FakeMessage(user_id=7)
+        message.delete = AsyncMock()
+        callback = FakeCallback(user_id=7, data="hide:auto", message=message)
+
+        await handlers.handle_hide_auto_news(callback)
+
+        message.delete.assert_awaited_once_with()
+        callback.answer.assert_awaited_once_with("Скрыто")
 
 
 class FakeCallback:

@@ -1,38 +1,243 @@
+"""Формирование HTML-сообщений для Telegram. HTML собирается только здесь."""
+
+from __future__ import annotations
+
 import html
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
+from urllib.parse import urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+
+    MSK_TZ = ZoneInfo("Europe/Moscow")
+except Exception:  # pragma: no cover - fallback, если в системе нет tzdata
+    MSK_TZ = timezone(timedelta(hours=3), name="MSK")
+
+MAX_MESSAGE_LEN = 4096
+SUMMARY_LIMIT = 200
+BULLET_PREFIX = "▪️ "
+
+_BATCH_HEADER_LIMIT = 80
+_BATCH_SOURCE_LIMIT = 40
+_BATCH_LINE_LIMIT = 650
+_DIGEST_HEADER_LIMIT = 100
+_DIGEST_SOURCE_LIMIT = 40
+_STREAM_TITLE_LIMIT = 300
+_STREAM_SOURCE_LIMIT = 100
+_STREAM_LINK_LIMIT = 1500
 
 
-def _extract_title_and_link(news_text: str) -> tuple[str, str]:
-    """Пытается вытащить title/link из строк вида `📰 ...\n🔗 ...`."""
-    lines = [line.strip() for line in news_text.splitlines() if line.strip()]
-    title = lines[0] if lines else "Без названия"
-    link = ""
-
-    for line in lines:
-        if line.startswith("📰"):
-            title = line.replace("📰", "", 1).strip() or title
-        if line.startswith("🔗"):
-            link = line.replace("🔗", "", 1).strip()
-
-    if not link and len(lines) > 1:
-        link = lines[-1]
-
-    return title, link
+def now_msk() -> datetime:
+    return datetime.now(timezone.utc).astimezone(MSK_TZ)
 
 
-def format_news_batch(news_items: Iterable[str], start_index: int = 1, title: str = "🗞 Новости") -> str:
-    """Форматирует батч из 3-5 новостей в единый HTML-блок."""
-    rows: list[str] = [f"<b>{html.escape(title)}</b>"]
+def to_msk(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(MSK_TZ)
 
-    for idx, news_text in enumerate(news_items, start=start_index):
-        item_title, item_link = _extract_title_and_link(news_text)
-        safe_title = html.escape(item_title)
-        safe_link = html.escape(item_link, quote=True)
 
-        if safe_link:
-            rows.append(f'{idx}. <a href="{safe_link}">{safe_title}</a>')
-        else:
-            rows.append(f"{idx}. {safe_title}")
+def format_msk_time(value) -> str:
+    dt = to_msk(value)
+    return dt.strftime("%H:%M") if dt else ""
 
-    return "\n".join(rows)
 
+def _one_line(text) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _escape(text, *, quote: bool = False) -> str:
+    return html.escape("" if text is None else str(text), quote=quote)
+
+
+def _escape_truncated(text, max_len: int) -> str:
+    """Экранирует текст, укладывая результат (включая сущности) в max_len символов."""
+    value = "" if text is None else str(text)
+    if max_len <= 0:
+        return ""
+    out: list[str] = []
+    used = 0
+    truncated = False
+    for ch in value:
+        piece = html.escape(ch, quote=False)
+        if used + len(piece) > max_len:
+            truncated = True
+            break
+        out.append(piece)
+        used += len(piece)
+    if truncated:
+        while out and used >= max_len:
+            used -= len(out.pop())
+        if used < max_len:
+            out.append("…")
+    return "".join(out)
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    text = _one_line(text)
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _safe_url(link) -> str:
+    """Возвращает ссылку, если её безопасно вставить в href Telegram-разметки."""
+    value = _one_line(link)
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return value
+
+
+def format_stream_news(item: dict) -> str:
+    """Формат потока: жирный заголовок-ссылка, описание до 200 символов, «Источник · ЧЧ:ММ» (МСК)."""
+    title = _escape_truncated(_one_line(item.get("title")) or "Без названия", _STREAM_TITLE_LIMIT)
+    link = _safe_url(item.get("link"))
+    safe_link = html.escape(link, quote=True) if link else ""
+    if safe_link and len(safe_link) <= _STREAM_LINK_LIMIT:
+        blocks = [f'<b><a href="{safe_link}">{title}</a></b>']
+    else:
+        blocks = [f"<b>{title}</b>"]
+
+    summary = _truncate_text(str(item.get("summary") or ""), SUMMARY_LIMIT)
+    if summary:
+        blocks.append(html.escape(summary, quote=False))
+
+    meta_parts: list[str] = []
+    source = _one_line(item.get("source") or "")
+    if source:
+        meta_parts.append(_escape_truncated(source, _STREAM_SOURCE_LIMIT))
+    time_str = format_msk_time(item.get("published"))
+    if time_str:
+        meta_parts.append(time_str)
+    if meta_parts:
+        blocks.append(" · ".join(meta_parts))
+
+    return "\n\n".join(blocks)[:MAX_MESSAGE_LEN]
+
+
+def _fit_bullet_line(title, link, max_len: int) -> str:
+    title_text = _one_line(title) or "Без названия"
+    link_text = _safe_url(link)
+    max_len = max(40, max_len)
+
+    if link_text:
+        safe_link = html.escape(link_text, quote=True)
+        open_tag = f'<a href="{safe_link}">'
+        close_tag = "</a>"
+        available = max_len - len(BULLET_PREFIX) - len(open_tag) - len(close_tag)
+        if available >= 10:
+            return f"{BULLET_PREFIX}{open_tag}{_escape_truncated(title_text, available)}{close_tag}"
+
+    available = max_len - len(BULLET_PREFIX)
+    return BULLET_PREFIX + _escape_truncated(title_text, available)
+
+
+def _group_by_source(items: Iterable[dict]) -> list[tuple[str, list[dict]]]:
+    order: list[str] = []
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        source = _one_line(item.get("source") or "") or "Без источника"
+        if source not in groups:
+            groups[source] = []
+            order.append(source)
+        groups[source].append(item)
+    return [(source, groups[source]) for source in order]
+
+
+def format_news_batch(items: Iterable[dict], title: str = "🗞 Новости") -> str:
+    """Ручные выдачи и пагинация: группировка по источникам, «▪️ заголовок-ссылка», без нумерации."""
+    valid_items = [item for item in items if isinstance(item, dict)]
+    header = f"<b>{_escape_truncated(_one_line(title), _BATCH_HEADER_LIMIT)}</b>"
+    if not valid_items:
+        return header
+
+    groups = [[source, list(group_items)] for source, group_items in _group_by_source(valid_items)]
+    count = len(valid_items)
+    line_limit = min(
+        _BATCH_LINE_LIMIT,
+        max(120, (MAX_MESSAGE_LEN - len(header) - 20) // max(1, count) - 55),
+    )
+
+    while True:
+        sections: list[str] = []
+        for source, group_items in groups:
+            lines = [f"<b>{_escape_truncated(source, _BATCH_SOURCE_LIMIT)}</b>"]
+            for item in group_items:
+                lines.append(_fit_bullet_line(item.get("title"), item.get("link"), line_limit))
+            sections.append("\n".join(lines))
+        text = header + ("\n\n" + "\n\n".join(sections) if sections else "")
+        if len(text) <= MAX_MESSAGE_LEN:
+            return text
+        if line_limit > 60:
+            line_limit = max(
+                60,
+                line_limit - max(20, (len(text) - MAX_MESSAGE_LEN) // max(1, count) + 10),
+            )
+            continue
+        # Даже минимальные строки не помещаются — убираем последнюю новость целиком,
+        # чтобы не обрезать HTML-теги посередине.
+        groups[-1][1].pop()
+        if not groups[-1][1]:
+            groups.pop()
+
+
+def format_digest_messages(
+    items: Iterable[dict],
+    title: str = "🗞 Дайджест новостей",
+    max_len: int = MAX_MESSAGE_LEN,
+) -> list[str]:
+    """Дайджест/топ: группировка по источникам, «▪️ заголовок-ссылка», без нумерации; режет по лимиту."""
+    valid_items = [item for item in items if isinstance(item, dict)]
+    if not valid_items:
+        return []
+
+    header = f"<b>{_escape_truncated(_one_line(title), _DIGEST_HEADER_LIMIT)}</b>"
+    continuation_header = f"<b>{_escape_truncated(_one_line(title), _DIGEST_HEADER_LIMIT)}</b> (продолжение)"
+    source_header_max = _DIGEST_SOURCE_LIMIT + len("<b></b>")
+    # Каждая строка гарантированно помещается в пустое сообщение вместе с заголовками.
+    max_line_len = max(80, max_len - len(continuation_header) - source_header_max - 10)
+
+    messages: list[str] = []
+    current_text = header
+    current_sources: set[str] = set()
+
+    for source, group_items in _group_by_source(valid_items):
+        source_line = f"<b>{_escape_truncated(source, _DIGEST_SOURCE_LIMIT)}</b>"
+        for item in group_items:
+            line = _fit_bullet_line(item.get("title"), item.get("link"), max_line_len)
+            if source in current_sources:
+                candidate = current_text + "\n" + line
+            else:
+                candidate = current_text + "\n\n" + source_line + "\n" + line
+
+            if len(candidate) > max_len:
+                messages.append(current_text)
+                current_text = continuation_header + "\n\n" + source_line + "\n" + line
+                current_sources = {source}
+            else:
+                current_text = candidate
+                current_sources.add(source)
+
+    if current_text:
+        messages.append(current_text)
+    return messages

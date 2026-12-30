@@ -1,0 +1,230 @@
+import unittest
+from datetime import datetime, timedelta, timezone
+
+import formatters
+
+
+def _item(index: int, source: str = "Lenta.ru", **overrides) -> dict:
+    item = {
+        "title": f"Заголовок {index}",
+        "link": f"https://example.com/news/{index}?a=1&b=2",
+        "source": source,
+        "summary": f"Описание новости {index}",
+        "published": datetime(2026, 12, 30, 11, 35, tzinfo=timezone.utc),
+    }
+    item.update(overrides)
+    return item
+
+
+class TimezoneTests(unittest.TestCase):
+    def test_msk_offset_is_utc_plus_3(self) -> None:
+        self.assertEqual(formatters.MSK_TZ.utcoffset(datetime(2026, 12, 30)), timedelta(hours=3))
+
+    def test_format_msk_time_converts_utc(self) -> None:
+        published = datetime(2026, 12, 30, 21, 30, tzinfo=timezone.utc)
+        self.assertEqual(formatters.format_msk_time(published), "00:30")
+
+    def test_format_msk_time_accepts_iso_string_and_none(self) -> None:
+        self.assertEqual(formatters.format_msk_time("2026-12-30T11:35:00+00:00"), "14:35")
+        self.assertEqual(formatters.format_msk_time(None), "")
+        self.assertEqual(formatters.format_msk_time("not a date"), "")
+
+    def test_now_msk_has_moscow_timezone(self) -> None:
+        self.assertEqual(formatters.now_msk().utcoffset(), timedelta(hours=3))
+
+
+class StreamFormatTests(unittest.TestCase):
+    def test_stream_news_basic_format(self) -> None:
+        item = _item(
+            1,
+            title="Заголовок <b>",
+            summary="Описание & подробности <script>alert(1)</script>",
+        )
+        text = formatters.format_stream_news(item)
+
+        blocks = text.split("\n\n")
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(
+            blocks[0],
+            '<b><a href="https://example.com/news/1?a=1&amp;b=2">Заголовок &lt;b&gt;</a></b>',
+        )
+        self.assertIn("Описание &amp; подробности", blocks[1])
+        self.assertNotIn("<script>", text)
+        self.assertTrue(blocks[2].endswith(" · 14:35"))
+        self.assertTrue(blocks[2].startswith("Lenta.ru"))
+
+    def test_stream_news_truncates_summary_to_200_chars(self) -> None:
+        item = _item(1, summary="а" * 250)
+        text = formatters.format_stream_news(item)
+        summary_block = text.split("\n\n")[1]
+
+        self.assertEqual(len(summary_block), 200)
+        self.assertTrue(summary_block.endswith("…"))
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+    def test_stream_news_omits_missing_summary_and_date(self) -> None:
+        item = _item(1, summary="", published=None)
+        text = formatters.format_stream_news(item)
+
+        self.assertEqual(
+            text,
+            '<b><a href="https://example.com/news/1?a=1&amp;b=2">Заголовок 1</a></b>\n\nLenta.ru',
+        )
+        self.assertNotIn(" · ", text)
+
+    def test_stream_news_omits_missing_source(self) -> None:
+        item = _item(1, source="", summary="", published=None)
+        text = formatters.format_stream_news(item)
+        self.assertEqual(
+            text,
+            '<b><a href="https://example.com/news/1?a=1&amp;b=2">Заголовок 1</a></b>',
+        )
+
+    def test_stream_news_escapes_link_and_falls_back_for_unsafe_scheme(self) -> None:
+        quoted = formatters.format_stream_news(
+            _item(1, link='https://example.com/?q="x"&y=1', source="", summary="", published=None)
+        )
+        self.assertIn('href="https://example.com/?q=&quot;x&quot;&amp;y=1"', quoted)
+
+        unsafe = formatters.format_stream_news(
+            _item(1, link="javascript:alert(1)", source="", summary="", published=None)
+        )
+        self.assertEqual(unsafe, "<b>Заголовок 1</b>")
+
+    def test_stream_news_stays_within_message_limit(self) -> None:
+        item = _item(1, title="Т" * 5000, summary="О" * 5000, source="S" * 5000)
+        text = formatters.format_stream_news(item)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+        long_link = _item(1, link="https://example.com/" + "a" * 5000)
+        text = formatters.format_stream_news(long_link)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertNotIn("<a href=", text)
+
+
+class GroupedFormatTests(unittest.TestCase):
+    def test_extract_title_and_link_removed(self) -> None:
+        self.assertFalse(hasattr(formatters, "_extract_title_and_link"))
+
+    def test_digest_groups_by_source_with_bullets_and_no_numbering(self) -> None:
+        items = [
+            _item(1, source="Lenta.ru"),
+            _item(2, source="BBC"),
+            _item(3, source="Lenta.ru"),
+        ]
+        messages = formatters.format_digest_messages(items, "🗞 Дайджест новостей")
+        self.assertEqual(len(messages), 1)
+        text = messages[0]
+
+        self.assertTrue(text.startswith("<b>🗞 Дайджест новостей</b>"))
+        # Новости группируются по источнику: сначала Lenta.ru (1 и 3), затем BBC (2).
+        self.assertLess(text.index("Заголовок 1"), text.index("Заголовок 3"))
+        self.assertLess(text.index("Заголовок 3"), text.index("Заголовок 2"))
+        self.assertLess(text.index("<b>Lenta.ru</b>"), text.index("<b>BBC</b>"))
+        self.assertEqual(text.count("▪️ "), 3)
+        self.assertNotIn("1. ", text)
+        self.assertNotIn("2. ", text)
+        self.assertIn(
+            '<a href="https://example.com/news/1?a=1&amp;b=2">Заголовок 1</a>', text
+        )
+
+    def test_digest_escapes_html_and_links(self) -> None:
+        items = [
+            _item(
+                1,
+                source="<b>Src</b>",
+                title="<i>Title</i> & co",
+                link='https://example.com/?q="x"&y=1',
+            )
+        ]
+        text = formatters.format_digest_messages(items, "Title <x>")[0]
+
+        self.assertNotIn("<i>", text)
+        self.assertIn("&lt;i&gt;Title&lt;/i&gt; &amp; co", text)
+        self.assertIn("Title &lt;x&gt;", text)
+        self.assertIn("&lt;b&gt;Src&lt;/b&gt;", text)
+        self.assertIn("&quot;x&quot;&amp;y=1", text)
+
+    def test_digest_unsafe_link_falls_back_to_plain_title(self) -> None:
+        text = formatters.format_digest_messages(
+            [_item(1, title="Текст", link="javascript:alert(1)")], "Дайджест"
+        )[0]
+        self.assertIn("▪️ Текст", text)
+        self.assertNotIn("<a href=", text)
+
+    def test_digest_splits_long_lists_within_limit(self) -> None:
+        items = [
+            _item(i, source=f"Source {i % 3}", title="Очень длинный заголовок " * 5)
+            for i in range(60)
+        ]
+        messages = formatters.format_digest_messages(items, "Дайджест")
+
+        self.assertGreater(len(messages), 1)
+        for index, text in enumerate(messages):
+            self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+            self.assertTrue(text.startswith("<b>Дайджест</b>"))
+            if index > 0:
+                self.assertIn("(продолжение)", text)
+            # Каждое сообщение должно быть валидным HTML-куском без обрывов тегов.
+            self.assertEqual(text.count("<a href="), text.count("</a>"))
+        total_bullets = sum(text.count("▪️ ") for text in messages)
+        self.assertEqual(total_bullets, len(items))
+
+    def test_news_batch_groups_by_source_and_keeps_limit(self) -> None:
+        items = [
+            _item(1, source="Lenta.ru"),
+            _item(2, source="BBC"),
+            _item(3, source="Lenta.ru"),
+            _item(4, source="BBC"),
+        ]
+        text = formatters.format_news_batch(items, title="📰 Lenta.ru")
+
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertTrue(text.startswith("<b>📰 Lenta.ru</b>"))
+        self.assertEqual(text.count("▪️ "), 4)
+        self.assertIn("<b>Lenta.ru</b>", text)
+        self.assertIn("<b>BBC</b>", text)
+        self.assertLess(text.index("<b>Lenta.ru</b>"), text.index("<b>BBC</b>"))
+        self.assertLess(text.index("Заголовок 1"), text.index("Заголовок 3"))
+        self.assertLess(text.index("Заголовок 3"), text.index("Заголовок 2"))
+        self.assertNotIn("1. ", text)
+
+    def test_news_batch_stays_within_limit_for_huge_titles_and_links(self) -> None:
+        items = [
+            _item(i, title="Т" * 2000, link="https://example.com/" + "a" * 500)
+            for i in range(4)
+        ]
+        text = formatters.format_news_batch(items, title="Заголовок")
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertEqual(text.count("▪️ "), 4)
+
+    def test_news_batch_overlong_link_falls_back_to_plain_title(self) -> None:
+        item = _item(1, title="Заголовок", link="https://example.com/" + "z" * 1000)
+        text = formatters.format_news_batch([item], title="Новости")
+
+        self.assertIn("▪️ Заголовок", text)
+        self.assertNotIn("<a href=", text)
+
+    def test_news_batch_with_many_items_keeps_valid_html_and_limit(self) -> None:
+        items = [_item(i, source=f"Source {i % 5}") for i in range(200)]
+        text = formatters.format_news_batch(items, title="Новости")
+
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertEqual(text.count("<a href="), text.count("</a>"))
+        self.assertGreater(text.count("▪️ "), 0)
+
+    def test_stream_href_expansion_does_not_break_limit(self) -> None:
+        # Много '&' в ссылке раздувает экранированный href — якорь должен отключиться.
+        link = "https://example.com/?" + "&" * 1000
+        text = formatters.format_stream_news(_item(1, link=link))
+
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertNotIn("<a href=", text)
+        self.assertEqual(text.count("<b>"), text.count("</b>"))
+
+    def test_digest_empty_items_returns_empty_list(self) -> None:
+        self.assertEqual(formatters.format_digest_messages([], "Дайджест"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

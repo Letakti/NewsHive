@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import parser as parser_module
@@ -14,40 +15,120 @@ def _prefs(delivery_mode="stream", only_top_news=False, max_items=2):
     }
 
 
+def _item(index: int, source: str = "Lenta.ru") -> dict:
+    return {
+        "title": f"Заголовок {index}",
+        "link": f"https://example.com/news/{index}",
+        "source": source,
+        "summary": f"Описание {index}",
+        "published": datetime(2026, 12, 30, 11, 35, tzinfo=timezone.utc),
+    }
+
+
 class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
-    async def _run_one_iteration(self, bot, prefs, *, quiet=False, general=None, top=None):
+    async def _run_one_iteration(
+        self,
+        bot,
+        prefs,
+        *,
+        quiet=False,
+        general=None,
+        top=None,
+        sent_links=None,
+        mark_mock=None,
+    ):
+        mark_mock = mark_mock or AsyncMock()
         with patch.object(parser_module, "get_bot_group_ids", AsyncMock(return_value=["-1001"])), \
              patch.object(parser_module, "get_preferences", AsyncMock(return_value=prefs)), \
              patch.object(parser_module, "_is_quiet_time", return_value=quiet), \
              patch.object(parser_module, "get_general_news", AsyncMock(return_value=general or [])), \
              patch.object(parser_module, "get_top_news", AsyncMock(return_value=top or [])), \
+             patch.object(
+                 parser_module, "get_sent_links", AsyncMock(return_value=set(sent_links or []))
+             ), \
+             patch.object(parser_module, "mark_links_sent", mark_mock), \
              patch.object(parser_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await parser_module.send_auto_news(bot)
+        return mark_mock
 
     async def test_stream_mode_sends_each_item(self) -> None:
         bot = AsyncMock()
-        await self._run_one_iteration(bot, _prefs(), general=["n1", "n2"])
+        items = [_item(1), _item(2)]
+        mark_mock = await self._run_one_iteration(bot, _prefs(), general=items)
 
         sent = [call.kwargs for call in bot.send_message.await_args_list]
-        self.assertEqual([item["text"] for item in sent], ["n1", "n2"])
-        for item in sent:
-            self.assertEqual(item["chat_id"], "-1001")
-            self.assertEqual(item["parse_mode"], "HTML")
+        self.assertEqual(len(sent), 2)
+        for call, item in zip(sent, items):
+            self.assertEqual(call["chat_id"], "-1001")
+            self.assertEqual(call["parse_mode"], "HTML")
+            self.assertIn(f"<b><a href=\"{item['link']}\">Заголовок", call["text"])
+            self.assertIn("Описание", call["text"])
+            self.assertIn("Lenta.ru · 14:35", call["text"])
+            # Превью включено.
+            self.assertFalse(call["link_preview_options"].is_disabled)
+            image_buttons = call["reply_markup"].inline_keyboard[0]
+            self.assertEqual([button.text for button in image_buttons], ["Читать", "Скрыть"])
+            self.assertEqual(image_buttons[0].url, item["link"])
+            self.assertEqual(image_buttons[1].callback_data, "hide:auto")
 
-    async def test_digest_mode_sends_single_message(self) -> None:
+        self.assertEqual(
+            [call.args for call in mark_mock.await_args_list],
+            [("-1001", [items[0]["link"]]), ("-1001", [items[1]["link"]])],
+        )
+
+    async def test_digest_mode_sends_grouped_message_without_numbering(self) -> None:
         bot = AsyncMock()
-        await self._run_one_iteration(bot, _prefs(delivery_mode="digest", only_top_news=True), top=["a", "b"])
+        items = [_item(1, "Lenta.ru"), _item(2, "BBC")]
+        mark_mock = await self._run_one_iteration(
+            bot, _prefs(delivery_mode="digest", only_top_news=True), top=items
+        )
 
         self.assertEqual(bot.send_message.await_count, 1)
-        text = bot.send_message.await_args.kwargs["text"]
+        call = bot.send_message.await_args.kwargs
+        text = call["text"]
         self.assertIn("Дайджест новостей", text)
-        self.assertIn("1. a", text)
-        self.assertIn("2. b", text)
+        self.assertIn("▪️ ", text)
+        self.assertIn("<b>Lenta.ru</b>", text)
+        self.assertIn("<b>BBC</b>", text)
+        self.assertNotIn("1. ", text)
+        self.assertNotIn("2. ", text)
+        self.assertTrue(call["disable_web_page_preview"])
+        mark_mock.assert_awaited_once_with("-1001", [items[0]["link"], items[1]["link"]])
+
+    async def test_already_sent_links_are_skipped(self) -> None:
+        bot = AsyncMock()
+        items = [_item(1), _item(2), _item(3)]
+        mark_mock = await self._run_one_iteration(
+            bot,
+            _prefs(max_items=2),
+            general=items,
+            sent_links=[items[0]["link"]],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 2)
+        texts = [call.kwargs["text"] for call in bot.send_message.await_args_list]
+        self.assertTrue(any("Заголовок 2" in text for text in texts))
+        self.assertTrue(any("Заголовок 3" in text for text in texts))
+        self.assertFalse(any("Заголовок 1" in text for text in texts))
+        self.assertEqual(
+            [call.args[1] for call in mark_mock.await_args_list],
+            [[items[1]["link"]], [items[2]["link"]]],
+        )
+
+    async def test_all_links_already_sent_sends_nothing(self) -> None:
+        bot = AsyncMock()
+        items = [_item(1)]
+        mark_mock = await self._run_one_iteration(
+            bot, _prefs(), general=items, sent_links=[items[0]["link"]]
+        )
+
+        self.assertEqual(bot.send_message.await_count, 0)
+        mark_mock.assert_not_awaited()
 
     async def test_quiet_hours_skip_sending_and_fetching(self) -> None:
         bot = AsyncMock()
-        await self._run_one_iteration(bot, _prefs(), quiet=True, general=["n1"])
+        await self._run_one_iteration(bot, _prefs(), quiet=True, general=[_item(1)])
 
         self.assertEqual(bot.send_message.await_count, 0)
 

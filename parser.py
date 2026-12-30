@@ -1,17 +1,26 @@
+import asyncio
+import calendar
+import html
+import random
+import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
 import aiohttp
 import feedparser
-import random
-import html
-from datetime import datetime
-from config import NEWS_SOURCES, NEWS_CATEGORIES
 from aiogram import Bot
-import asyncio
+from aiogram.types import LinkPreviewOptions
+
+from config import NEWS_CATEGORIES, NEWS_SOURCES
+from formatters import MSK_TZ, format_digest_messages, format_stream_news, now_msk
 from logger import logger
 from storage.db import (
     add_user_source as db_add_user_source,
     get_bot_group_ids,
     get_preferences as db_get_preferences,
+    get_sent_links,
     get_user_sources_for_user,
+    mark_links_sent,
     remove_user_source as db_remove_user_source,
     update_preferences as db_update_preferences,
 )
@@ -23,28 +32,74 @@ DEFAULT_PREFERENCES = {
     "quiet_hours": {"start": 23, "end": 7},
 }
 
-async def fetch_feed(url: str) -> list:
-    """Асинхронно получает и парсит RSS-ленту"""
+_MAX_FEED_ITEMS = 5
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_html(raw) -> str:
+    if not raw:
+        return ""
+    text = _SCRIPT_STYLE_RE.sub(" ", str(raw))
+    text = _TAG_RE.sub(" ", text)
+    text = html.unescape(text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _entry_published(entry) -> datetime | None:
+    for key in ("published_parsed", "updated_parsed"):
+        parsed = entry.get(key)
+        if parsed:
+            try:
+                return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
+            except (ValueError, OverflowError, TypeError):
+                pass
+    raw = entry.get("published") or entry.get("updated")
+    if raw:
+        try:
+            dt = parsedate_to_datetime(str(raw))
+        except (TypeError, ValueError, IndexError):
+            dt = None
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+    return None
+
+
+async def fetch_feed(url: str, source: str = "") -> list[dict]:
+    """Асинхронно получает и парсит RSS-ленту. Возвращает список словарей новостей."""
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=10) as response:
-                content = await response.text()
-                feed = feedparser.parse(content)
-                
-                if feed.get("bozo", 0) != 0:
-                    logger.error(f"Ошибка парсинга {url}: {feed.bozo_exception}")
-                    return []
-                
-                return [
-                    {
-                        "title": entry.title,
-                        "link": entry.link,
-                        "published": entry.get("published", "")
-                    } for entry in feed.entries[:5]
-                ]
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as response:
+                content = await response.text(errors="replace")
+        feed = feedparser.parse(content)
+
+        if feed.get("bozo", 0) != 0 and not feed.entries:
+            logger.error(f"Ошибка парсинга {url}: {feed.bozo_exception}")
+            return []
+
+        items: list[dict] = []
+        for entry in feed.entries[:_MAX_FEED_ITEMS]:
+            link = (entry.get("link") or "").strip()
+            if not link:
+                continue
+            items.append(
+                {
+                    "title": _strip_html(entry.get("title")) or "Без названия",
+                    "link": link,
+                    "source": source or url,
+                    "summary": _strip_html(entry.get("summary") or entry.get("description") or ""),
+                    "published": _entry_published(entry),
+                }
+            )
+        return items
     except Exception as e:
         logger.error(f"Ошибка при запросе к {url}: {str(e)}")
         return []
+
 
 def _normalize_preferences(raw: dict | None) -> dict:
     data = raw or {}
@@ -93,24 +148,36 @@ async def update_preferences(chat_id: str, **updates):
     updated = await db_update_preferences(str(chat_id), **payload)
     return _normalize_preferences(updated)
 
+
 async def add_user_source(user_id: str, name: str, url: str):
     """Добавляет источник для конкретного пользователя"""
     if not await db_add_user_source(user_id, name, url):
         return "⚠️ У вас уже есть такой источник!"
     return f"✅ Источник {name} добавлен в вашу коллекцию!"
 
-async def get_random_news(user_id: str):
-    """Возвращает 5 случайных новостей"""
+
+def _dedupe_news(items: list[dict]) -> list[dict]:
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for item in items:
+        link = item.get("link")
+        if not link or link in seen:
+            continue
+        seen.add(link)
+        unique.append(item)
+    return unique
+
+
+async def get_random_news(user_id: str) -> list[dict]:
+    """Возвращает до 5 случайных новостей со всех источников пользователя."""
     all_sources = await get_user_sources(user_id)
-    sources = list(all_sources.values())
-    
-    tasks = [fetch_feed(url) for url in sources]
+
+    tasks = [fetch_feed(url, name) for name, url in all_sources.items()]
     results = await asyncio.gather(*tasks)
-    
-    all_news = [news for sublist in results for news in sublist if news]
-    random_news = random.sample(all_news, min(5, len(all_news)))
-    
-    return [f"📰 {news['title']}\n🔗 {news['link']}" for news in random_news]
+
+    all_news = _dedupe_news([news for sublist in results for news in sublist if news])
+    return random.sample(all_news, min(5, len(all_news)))
+
 
 async def get_user_sources(user_id: str):
     """Возвращает все источники пользователя (стандартные + свои)"""
@@ -122,69 +189,65 @@ async def get_custom_user_sources(user_id: str) -> dict:
     """Возвращает только пользовательские источники (без стандартных)."""
     return await get_user_sources_for_user(str(user_id))
 
-async def get_latest_news(user_id: str, source: str, is_category: bool = False) -> list:
-    """Возвращает новости в виде строк (работает с источниками и категориями)"""
+
+async def get_latest_news(user_id: str, source: str, is_category: bool = False) -> list[dict]:
+    """Возвращает новости (список словарей) для источника или категории."""
     if is_category:
-        sources = NEWS_CATEGORIES.get(source, [])
-        if not sources:
-            return ["⚠️ В этой категории пока нет источников."]
-        
-        tasks = [get_latest_news(user_id, src) for src in sources]
+        source_names = NEWS_CATEGORIES.get(source, [])
+        if not source_names:
+            return []
+
+        all_sources = await get_user_sources(user_id)
+        targets = [(name, all_sources[name]) for name in source_names if name in all_sources]
+        if not targets:
+            return []
+
+        tasks = [fetch_feed(url, name) for name, url in targets]
         results = await asyncio.gather(*tasks)
-        all_news = [item for sublist in results for item in sublist]
+        all_news = _dedupe_news([item for sublist in results for item in sublist])
         return all_news[:5]
-    
+
     all_sources = await get_user_sources(user_id)
     url = all_sources.get(source)
-    
     if not url:
-        return ["⚠️ Источник не найден."]
-    
-    news = await fetch_feed(url)
-    # Форматируем словари в строки
-    return [f"📰 {item['title']}\n🔗 {item['link']}" for item in news] if news else []
+        return []
+
+    return await fetch_feed(url, source)
 
 
-async def get_general_news(limit: int = 5) -> list:
-    tasks = [fetch_feed(url) for url in NEWS_SOURCES.values()]
+async def get_general_news(limit: int = 5) -> list[dict]:
+    tasks = [fetch_feed(url, name) for name, url in NEWS_SOURCES.items()]
     results = await asyncio.gather(*tasks)
-    all_news = [item for sublist in results for item in sublist if item]
+    all_news = _dedupe_news([item for sublist in results for item in sublist if item])
     random.shuffle(all_news)
-
-    formatted_news = []
-    for news in all_news:
-        link = news.get("link", "")
-        if not link:
-            continue
-        safe_link = html.escape(link, quote=True)
-        title = html.escape(news.get("title", "Без названия"))
-        formatted_news.append(f'<a href="{safe_link}">{title}</a>')
-        if len(formatted_news) >= limit:
-            break
-    return formatted_news
+    return all_news[:limit]
 
 
-def _is_quiet_time(quiet_hours: dict) -> bool:
-    now = datetime.now().hour
+def _is_quiet_time(quiet_hours: dict, now: datetime | None = None) -> bool:
+    if now is None:
+        current = now_msk()
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=MSK_TZ)
+    else:
+        current = now.astimezone(MSK_TZ)
+
+    hour = current.hour
     start = quiet_hours.get("start", 23)
     end = quiet_hours.get("end", 7)
     if start == end:
         return False
     if start < end:
-        return start <= now < end
-    return now >= start or now < end
-
-
-def build_digest_message(news_items: list[str]) -> str:
-    body = "\n".join(f"{idx + 1}. {item}" for idx, item in enumerate(news_items))
-    return f"🗞 <b>Дайджест новостей</b>\n\n{body}"
+        return start <= hour < end
+    return hour >= start or hour < end
 
 
 async def send_auto_news(bot: Bot):
+    from keyboards import stream_news_keyboard
+
     while True:
         try:
             group_ids = await get_bot_group_ids()
-            
+
             # Отправляем новости в каждую группу с учетом настроек
             for chat_id in group_ids:
                 try:
@@ -194,38 +257,46 @@ async def send_auto_news(bot: Bot):
                         continue
 
                     limit = preferences["max_items_per_push"]
-                    if preferences["only_top_news"]:
-                        news = await get_top_news(user_id="auto_broadcast", limit=limit)
-                    else:
-                        news = await get_general_news(limit=limit)
+                    sent_links = await get_sent_links(chat_id)
 
-                    if not news:
-                        logger.info(f"Авторассылка пропущена для {chat_id}: список новостей пуст")
+                    if preferences["only_top_news"]:
+                        candidates = await get_top_news(user_id="auto_broadcast", limit=limit * 2 + 5)
+                    else:
+                        candidates = await get_general_news(limit=30)
+
+                    fresh = [item for item in candidates if item.get("link") not in sent_links][:limit]
+                    if not fresh:
+                        logger.info(f"Авторассылка пропущена для {chat_id}: нет новых новостей")
                         continue
 
                     if preferences["delivery_mode"] == "digest":
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=build_digest_message(news),
-                            parse_mode="HTML",
-                            disable_web_page_preview=True,
-                        )
-                    else:
-                        for item in news:
+                        for text in format_digest_messages(fresh, "🗞 Дайджест новостей"):
                             await bot.send_message(
                                 chat_id=chat_id,
-                                text=item,
+                                text=text,
                                 parse_mode="HTML",
                                 disable_web_page_preview=True,
                             )
+                        await mark_links_sent(chat_id, [item["link"] for item in fresh])
+                    else:
+                        for item in fresh:
+                            await bot.send_message(
+                                chat_id=chat_id,
+                                text=format_stream_news(item),
+                                parse_mode="HTML",
+                                link_preview_options=LinkPreviewOptions(is_disabled=False),
+                                reply_markup=stream_news_keyboard(item["link"]),
+                            )
+                            await mark_links_sent(chat_id, [item["link"]])
                 except Exception as e:
                     logger.error(f"Ошибка отправки в группу {chat_id}: {e}")
-        
+
         except Exception as e:
             logger.error(f"Ошибка в автоотправке: {e}")
-        
+
         # Ждем 1 час
         await asyncio.sleep(3600)
+
 
 async def remove_user_source(user_id: str, source_name: str):
     """Удаляет источник пользователя"""
@@ -233,27 +304,16 @@ async def remove_user_source(user_id: str, source_name: str):
         return "❌ Этот источник нельзя удалить (он стандартный или отсутствует)"
     return f"✅ Источник '{source_name}' удален!"
 
-async def get_top_news(user_id: str, limit: int = 5) -> list:
-    """Собирает главные новости только из категории 'Основные'"""
-    # Получаем источники для категории "Основные новости"
-    main_sources = NEWS_CATEGORIES.get("📌 Основные новости", [])
-    
-    # Параллельно запрашиваем новости из этих источников
-    tasks = [fetch_feed(NEWS_SOURCES[source]) for source in main_sources]
-    results = await asyncio.gather(*tasks)
-    
-    all_news = [news for sublist in results for news in sublist if news]
-    
-    # Форматируем вывод
-    formatted_news = []
-    for news in all_news[:limit]:
-        link = news.get("link", "")
-        if not link:
-            continue
 
-        safe_link = html.escape(link, quote=True)
-        title = html.escape(news.get("title", "Без названия"))
-        item_index = len(formatted_news) + 1
-        formatted_news.append(f'{item_index}. <a href="{safe_link}">{title}</a>')
-    
-    return formatted_news if formatted_news else []
+async def get_top_news(user_id: str, limit: int = 5) -> list[dict]:
+    """Собирает главные новости только из категории 'Основные'"""
+    main_sources = NEWS_CATEGORIES.get("📌 Основные новости", [])
+    targets = [(name, NEWS_SOURCES[name]) for name in main_sources if name in NEWS_SOURCES]
+    if not targets:
+        return []
+
+    tasks = [fetch_feed(url, name) for name, url in targets]
+    results = await asyncio.gather(*tasks)
+
+    all_news = _dedupe_news([news for sublist in results for news in sublist if news])
+    return all_news[:limit]

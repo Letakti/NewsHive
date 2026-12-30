@@ -3,3 +3,4 @@ aiohttp
 feedparser
 requests
 aiosqlite
+tzdata

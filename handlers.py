@@ -30,7 +30,7 @@ from keyboards import (
 from config import ADMIN_IDS, NEWS_CATEGORIES
 from logger import logger  # Импортируем логер
 from storage.db import add_bot_group, get_user_sources_for_user, remove_bot_group
-from formatters import format_news_batch
+from formatters import format_digest_messages, format_news_batch
 from debug_panel import (
     check_rss_sources,
     collect_db_snapshot,
@@ -67,8 +67,10 @@ def _build_news_keyboard(session_id: str, page: int, total_items: int) -> Inline
     return InlineKeyboardMarkup(inline_keyboard=[buttons])
 
 
-async def _send_news_batch(message: Message, user_id: str, news_list: list[str], title: str, origin: str):
-    valid_news = [news for news in news_list if isinstance(news, str) and news.strip()]
+async def _send_news_batch(message: Message, user_id: str, news_list: list[dict], title: str, origin: str):
+    valid_news = [
+        news for news in news_list if isinstance(news, dict) and (news.get("title") or news.get("link"))
+    ]
     if not valid_news:
         await message.answer("😢 Не удалось загрузить новости.")
         return
@@ -82,7 +84,7 @@ async def _send_news_batch(message: Message, user_id: str, news_list: list[str],
     }
 
     first_batch = valid_news[:NEWS_BATCH_SIZE]
-    text = format_news_batch(first_batch, start_index=1, title=title)
+    text = format_news_batch(first_batch, title=title)
     keyboard = _build_news_keyboard(session_id, page=0, total_items=len(valid_news))
     await message.answer(text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
 
@@ -166,17 +168,14 @@ async def handle_random_news_button(message: Message):
 @router.message(lambda message: message.text == "📌 Основные новости")
 async def handle_top_news_button(message: Message):
     user_id = str(message.from_user.id)
-    news_list = await get_top_news(user_id)
-    
-    if not news_list:
+    news_items = await get_top_news(user_id)
+
+    if not news_items:
         await message.answer("😢 Нет свежих главных новостей.")
         return
-    
-    await message.answer(
-        "📌 <b>Главные новости:</b>\n\n" + "\n".join(news_list),
-        parse_mode="HTML",
-        disable_web_page_preview=True
-    )
+
+    for text in format_digest_messages(news_items, "📌 Главные новости"):
+        await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
 
 
 @router.message(Command("top"))
@@ -331,10 +330,16 @@ async def handle_news_pagination(callback: CallbackQuery):
         await callback.answer("Больше новостей нет")
         return
 
-    text = format_news_batch(batch, start_index=start + 1, title=session["title"])
+    text = format_news_batch(batch, title=session["title"])
     keyboard = _build_news_keyboard(session_id, page=page, total_items=total_items)
     await callback.message.edit_text(text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
     await callback.answer()
+
+
+@router.callback_query(lambda c: c.data == "hide:auto")
+async def handle_hide_auto_news(callback: CallbackQuery):
+    await callback.message.delete()
+    await callback.answer("Скрыто")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("prefs:"))

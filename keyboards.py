@@ -12,6 +12,15 @@ def main_menu():
     ], resize_keyboard=True)
 
 
+def stream_news_keyboard(link: str) -> InlineKeyboardMarkup:
+    """Кнопки для сообщения в режиме потока: «Читать» и «Скрыть»."""
+    buttons = []
+    if link:
+        buttons.append(InlineKeyboardButton(text="Читать", url=link))
+    buttons.append(InlineKeyboardButton(text="Скрыть", callback_data="hide:auto"))
+    return InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+
 def feed_settings_menu(preferences: dict):
     delivery_mode = "Поток" if preferences["delivery_mode"] == "stream" else "Дайджест"
     top_only = "Да" if preferences["only_top_news"] else "Нет"

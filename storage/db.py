@@ -42,6 +42,14 @@ SCHEMA_STATEMENTS = (
         added_at TIMESTAMP
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS sent_news (
+        chat_id TEXT NOT NULL,
+        link TEXT NOT NULL,
+        sent_at TIMESTAMP NOT NULL,
+        PRIMARY KEY (chat_id, link)
+    )
+    """,
 )
 
 
@@ -296,6 +304,48 @@ async def add_bot_group(chat_id: str) -> None:
 
 async def remove_bot_group(chat_id: str) -> None:
     await _execute_write("DELETE FROM bot_groups WHERE chat_id = ?", (str(chat_id),))
+
+
+async def get_sent_links(chat_id: str) -> set[str]:
+    query = "SELECT link FROM sent_news WHERE chat_id = ?"
+    params = (str(chat_id),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query, params)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return set()
+    return {row[0] for row in rows}
+
+
+async def mark_links_sent(chat_id: str, links) -> None:
+    unique_links = list(dict.fromkeys(link for link in links if link))
+    if not unique_links:
+        return
+    now = _utc_now()
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                await conn.execute("BEGIN")
+                await conn.executemany(
+                    """
+                    INSERT INTO sent_news (chat_id, link, sent_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(chat_id, link) DO NOTHING
+                    """,
+                    [(str(chat_id), link, now) for link in unique_links],
+                )
+                await conn.commit()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        logger.exception("DB write failed: mark_links_sent | chat_id=%s | error=%s", chat_id, exc)
+        raise exc
 
 
 async def get_bot_group_ids() -> list[str]:
