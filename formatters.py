@@ -245,6 +245,175 @@ def format_saved_news_messages(
     return chunks
 
 
+def _as_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_temperature(value) -> str:
+    number = _as_float(value)
+    if number is None:
+        return ""
+    rounded = round(number)
+    return f"{rounded}°C"
+
+
+def _format_rate_value(value) -> str:
+    number = _as_float(value)
+    if number is None:
+        return ""
+    return f"{number:.2f}".replace(".", ",") + " ₽"
+
+
+def _format_rate_delta(value, previous) -> str:
+    current = _as_float(value)
+    old = _as_float(previous)
+    if current is None or old is None:
+        return ""
+    diff = current - old
+    if abs(diff) < 0.005:
+        return " (без изменений)"
+    sign = "+" if diff > 0 else "−"
+    return f" ({sign}{abs(diff):.2f})".replace(".", ",")
+
+
+def _morning_news_line(item: dict, max_len: int = 320) -> str:
+    source = _one_line(item.get("source") or "")
+    suffix = ""
+    if source:
+        suffix = f" · <i>{_escape_truncated(source, 30)}</i>"
+    line = _fit_bullet_line(
+        item.get("title"), item.get("link"), max(60, max_len - len(suffix)), None
+    )
+    return line + suffix
+
+
+def format_morning_digest(
+    news_items: Iterable[dict],
+    *,
+    city: str | None = None,
+    weather: dict | None = None,
+    rates: dict | None = None,
+    now=None,
+    title: str = "☀️ Доброе утро!",
+) -> str:
+    """Утренняя сводка: главное за ночь, погода (если есть) и курсы валют (если есть)."""
+    current = to_msk(now) or now_msk()
+    date_text = current.strftime("%d.%m")
+    header = (
+        f"<b>{_escape_truncated(_one_line(title), 80)}</b> · "
+        f"<i>{date_text}</i>"
+    )
+
+    news_lines: list[str] = []
+    for item in news_items or []:
+        if not isinstance(item, dict):
+            continue
+        if not (item.get("title") or item.get("link")):
+            continue
+        news_lines.append(_morning_news_line(item, 320))
+    if news_lines:
+        news_section = "📰 <b>Главное за ночь</b>\n" + "\n".join(news_lines)
+    else:
+        news_section = "📰 <b>Главное за ночь</b>\nНовостей за ночь не нашлось."
+
+    extra_sections: list[str] = []
+
+    if isinstance(weather, dict):
+        weather_parts: list[str] = []
+        description = _escape_truncated(
+            _one_line(weather.get("description") or "Погода"), 60
+        )
+        temperature = _format_temperature(weather.get("temperature"))
+        apparent = _format_temperature(weather.get("apparent"))
+        if temperature:
+            main_line = f"{description}, <b>{temperature}</b>"
+            if apparent:
+                main_line += f" (ощущается как {apparent})"
+        else:
+            main_line = description
+        weather_parts.append(main_line)
+
+        details: list[str] = []
+        wind = _as_float(weather.get("wind_speed"))
+        if wind is not None:
+            details.append(f"ветер {round(wind)} м/с")
+        temp_max = _format_temperature(weather.get("temp_max"))
+        temp_min = _format_temperature(weather.get("temp_min"))
+        if temp_max and temp_min:
+            details.append(f"днём {temp_max}, ночью {temp_min}")
+        elif temp_max:
+            details.append(f"днём до {temp_max}")
+        if details:
+            weather_parts.append(", ".join(details))
+
+        city_text = _escape_truncated(_one_line(city or ""), 60)
+        weather_header = "🌤 <b>Погода"
+        if city_text:
+            weather_header += f" · {city_text}"
+        weather_header += "</b>"
+        extra_sections.append(weather_header + "\n" + "\n".join(weather_parts))
+
+    if isinstance(rates, dict):
+        rate_lines: list[str] = []
+        for code, label in (("usd", "USD"), ("eur", "EUR")):
+            entry = rates.get(code)
+            if not isinstance(entry, dict):
+                continue
+            value = _as_float(entry.get("value"))
+            if value is None:
+                continue
+            line = f"<b>{label}</b>: {_format_rate_value(value)}"
+            line += _format_rate_delta(value, entry.get("previous"))
+            rate_lines.append(line)
+        if rate_lines:
+            extra_sections.append(
+                "💱 <b>Курсы валют ЦБ РФ</b>\n" + "\n".join(rate_lines)
+            )
+
+    footer = "<i>Настроить сводку: /morning</i>"
+    while news_lines:
+        blocks = [header, news_section, *extra_sections, footer]
+        text = "\n\n".join(blocks)
+        if len(text) <= MAX_MESSAGE_LEN:
+            return text
+        news_lines.pop()
+        if news_lines:
+            news_section = "📰 <b>Главное за ночь</b>\n" + "\n".join(news_lines)
+        else:
+            news_section = "📰 <b>Главное за ночь</b>\nНовостей за ночь не нашлось."
+    return "\n\n".join([header, news_section, *extra_sections, footer])[:MAX_MESSAGE_LEN]
+
+
+def format_morning_settings_text(settings: dict | None) -> str:
+    data = settings or {}
+    enabled = "включена" if data.get("enabled") else "выключена"
+    weather = "включена" if data.get("weather_enabled") else "выключена"
+    currency = "включена" if data.get("currency_enabled") else "выключена"
+    city = _escape_truncated(_one_line(data.get("city") or "не выбран"), 80)
+    return (
+        "☀️ <b>Утренняя сводка</b>\n\n"
+        f"Сводка: <b>{enabled}</b>\n"
+        f"Город: <b>{city}</b>\n"
+        f"Погода: <b>{weather}</b>\n"
+        f"Курсы валют: <b>{currency}</b>\n\n"
+        "Раз в день утром по Москве бот присылает главное за ночь. "
+        "Погоду и курсы валют можно включить по желанию — они берутся "
+        "из бесплатных источников (Open-Meteo и ЦБ РФ).\n"
+        "Выберите, что изменить:"
+    )
+
+
+def format_morning_city_saved_text(settings: dict | None) -> str:
+    data = settings or {}
+    city = _escape_truncated(_one_line(data.get("city") or ""), 80)
+    return f"✅ Город сохранён: <b>{city}</b>.\n\n" + format_morning_settings_text(data)
+
+
 def _related_suffix(related, budget: int) -> str:
     if not related or budget <= 0:
         return ""

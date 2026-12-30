@@ -12,6 +12,7 @@ def main_menu():
         [KeyboardButton(text="📰 Новости по источнику"), KeyboardButton(text="📂 Новости по категории")],
         [KeyboardButton(text="🎲 Рандомные новости"), KeyboardButton(text="📌 Основные новости")],
         [KeyboardButton(text="⚙️ Управление источниками")],
+        [KeyboardButton(text="☀️ Утренняя сводка")],
         [KeyboardButton(text="⚙️ Настройки ленты")]
     ], resize_keyboard=True)
 
@@ -65,6 +66,26 @@ def feed_settings_menu(preferences: dict):
             ],
         ]
     )
+
+def morning_settings_menu(settings: dict | None) -> InlineKeyboardMarkup:
+    data = settings or {}
+    enabled = "Вкл" if data.get("enabled") else "Выкл"
+    weather = "Вкл" if data.get("weather_enabled") else "Выкл"
+    currency = "Вкл" if data.get("currency_enabled") else "Выкл"
+    city = " ".join(str(data.get("city") or "не выбран").split())
+    if len(city) > 25:
+        city = city[:24].rstrip() + "…"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"Утренняя сводка: {enabled}", callback_data="morning:toggle")],
+            [
+                InlineKeyboardButton(text=f"Погода: {weather}", callback_data="morning:toggle_weather"),
+                InlineKeyboardButton(text=f"Курсы валют: {currency}", callback_data="morning:toggle_currency"),
+            ],
+            [InlineKeyboardButton(text=f"Город: {city}", callback_data="morning:city")],
+        ]
+    )
+
 
 async def sources_menu(user_id: str):
     """Кнопки выбора источников"""

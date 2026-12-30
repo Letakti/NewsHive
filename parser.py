@@ -3,7 +3,7 @@ import calendar
 import html
 import random
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import aiohttp
@@ -12,15 +12,23 @@ from aiogram import Bot
 from aiogram.types import LinkPreviewOptions
 
 from clustering import cluster_news, collapse_news_clusters
-from config import AUTO_CHECK_INTERVAL, NEWS_CATEGORIES, NEWS_SOURCES
+from config import (
+    AUTO_CHECK_INTERVAL,
+    MORNING_DIGEST_HOUR,
+    NEWS_CATEGORIES,
+    NEWS_SOURCES,
+)
 from formatters import (
     MSK_TZ,
     format_digest_messages,
     format_follow_match,
+    format_morning_digest,
     format_stream_news,
     now_msk,
+    to_msk,
 )
 from logger import logger
+from morning import fetch_currency_rates, fetch_weather, resolve_city
 from storage.db import (
     add_saved_news as db_add_saved_news,
     add_user_follow as db_add_user_follow,
@@ -28,6 +36,8 @@ from storage.db import (
     add_user_source as db_add_user_source,
     get_auto_delivery_chat_ids,
     get_cached_news as db_get_cached_news,
+    get_morning_digest_chat_ids,
+    get_morning_settings as db_get_morning_settings,
     get_preferences as db_get_preferences,
     get_saved_news as db_get_saved_news,
     get_sent_links,
@@ -42,6 +52,8 @@ from storage.db import (
     remove_user_source as db_remove_user_source,
     remember_news_item as db_remember_news_item,
     set_auto_slot as db_set_auto_slot,
+    set_morning_date as db_set_morning_date,
+    update_morning_settings as db_update_morning_settings,
     update_preferences as db_update_preferences,
 )
 
@@ -60,6 +72,9 @@ EVENING_START_HOUR = 18
 EVENING_END_HOUR = 23
 FOLLOW_MAX_MESSAGES_PER_CHECK = 5
 KEYWORD_MAX_LEN = 100
+MORNING_DIGEST_WINDOW_HOURS = 4
+OVERNIGHT_HOURS = 12
+MORNING_NEWS_LIMIT = 5
 
 DEFAULT_PREFERENCES = {
     "delivery_mode": "stream",
@@ -435,6 +450,145 @@ async def remove_saved_news(user_id: str, token: str) -> bool:
     return await db_remove_saved_news(str(user_id), str(token))
 
 
+async def get_morning_settings(user_id: str) -> dict:
+    return await db_get_morning_settings(str(user_id))
+
+
+async def update_morning_settings(user_id: str, **updates) -> dict:
+    return await db_update_morning_settings(str(user_id), **updates)
+
+
+async def set_morning_date(user_id: str, date_str: str | None) -> None:
+    await db_set_morning_date(str(user_id), date_str)
+
+
+def current_morning_date(now: datetime | None = None) -> str:
+    return _as_msk(now).strftime("%Y-%m-%d")
+
+
+def is_morning_digest_due(settings: dict | None, now: datetime | None = None) -> bool:
+    """Пора ли отправлять утреннюю сводку: включена, ещё не отправлена сегодня и сейчас утро."""
+    data = settings or {}
+    if not data.get("enabled"):
+        return False
+    current = _as_msk(now)
+    if data.get("last_morning_date") == current.strftime("%Y-%m-%d"):
+        return False
+    end_hour = min(24, MORNING_DIGEST_HOUR + MORNING_DIGEST_WINDOW_HOURS)
+    return MORNING_DIGEST_HOUR <= current.hour < end_hour
+
+
+async def get_overnight_top_news(
+    user_id: str, now: datetime | None = None, limit: int = MORNING_NEWS_LIMIT
+) -> list[dict]:
+    """Главные новости за последние OVERNIGHT_HOURS часов; если дат нет — просто топ."""
+    candidates = await get_auto_news(str(user_id), only_top_news=True, limit=20)
+    if not candidates:
+        return []
+    current = _as_msk(now)
+    cutoff = current - timedelta(hours=OVERNIGHT_HOURS)
+    latest_allowed = current + timedelta(hours=1)
+    fresh: list[dict] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        published = to_msk(item.get("published"))
+        if published is not None and cutoff <= published <= latest_allowed:
+            fresh.append(item)
+    selected = fresh if fresh else [item for item in candidates if isinstance(item, dict)]
+    return selected[:limit]
+
+
+async def _safe_overnight_news(user_id: str, now: datetime | None) -> list[dict]:
+    try:
+        return await get_overnight_top_news(str(user_id), now=now, limit=MORNING_NEWS_LIMIT)
+    except Exception as exc:
+        logger.error(f"Утренняя сводка: не удалось получить новости для {user_id}: {exc}")
+        return []
+
+
+async def _safe_weather(city: str) -> dict | None:
+    try:
+        location = await resolve_city(city)
+        if not location:
+            return None
+        return await fetch_weather(location["latitude"], location["longitude"])
+    except Exception as exc:
+        logger.warning(f"Утренняя сводка: не удалось получить погоду для «{city}»: {exc}")
+        return None
+
+
+async def _safe_rates() -> dict | None:
+    try:
+        return await fetch_currency_rates()
+    except Exception as exc:
+        logger.warning(f"Утренняя сводка: не удалось получить курсы валют: {exc}")
+        return None
+
+
+async def build_morning_digest(
+    user_id: str, settings: dict, now: datetime | None = None
+) -> str:
+    """Собирает текст утренней сводки: новости + включённые пользователем блоки."""
+    current = _as_msk(now)
+    tasks: list = [_safe_overnight_news(str(user_id), current)]
+    with_weather = bool(settings.get("weather_enabled") and settings.get("city"))
+    with_currency = bool(settings.get("currency_enabled"))
+    if with_weather:
+        tasks.append(_safe_weather(str(settings.get("city"))))
+    if with_currency:
+        tasks.append(_safe_rates())
+
+    results = await asyncio.gather(*tasks)
+    index = 0
+    news_items = results[index] or []
+    index += 1
+    weather = None
+    if with_weather:
+        weather = results[index]
+        index += 1
+    rates = None
+    if with_currency:
+        rates = results[index]
+
+    return format_morning_digest(
+        news_items,
+        city=settings.get("city"),
+        weather=weather,
+        rates=rates,
+        now=current,
+    )
+
+
+async def deliver_morning_digests(bot: Bot, now: datetime | None = None) -> int:
+    """Рассылает персональные утренние сводки. Возвращает число отправленных."""
+    current = _as_msk(now)
+    try:
+        user_ids = await get_morning_digest_chat_ids()
+    except Exception as exc:
+        logger.error(f"Утренняя сводка: не удалось получить список пользователей: {exc}")
+        return 0
+
+    sent_total = 0
+    for user_id in user_ids:
+        try:
+            settings = await get_morning_settings(user_id)
+            if not is_morning_digest_due(settings, current):
+                continue
+            text = await build_morning_digest(user_id, settings, now=current)
+            await bot.send_message(
+                chat_id=user_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            await set_morning_date(user_id, current_morning_date(current))
+            sent_total += 1
+        except Exception as exc:
+            logger.error(f"Утренняя сводка: ошибка отправки для {user_id}: {exc}")
+    return sent_total
+
+
 def select_fresh_story_clusters(
     candidates: list[dict],
     sent_links: set[str],
@@ -632,6 +786,9 @@ async def send_auto_news(bot: Bot):
 
             # Подписки на слова проверяются на каждом цикле, независимо от расписания.
             await deliver_follow_matches(bot, now=current)
+
+            # Утренние сводки — персонально, только для тех, кто их включил.
+            await deliver_morning_digests(bot, now=current)
 
         except Exception as e:
             logger.error(f"Ошибка в автоотправке: {e}")

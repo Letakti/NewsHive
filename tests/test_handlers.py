@@ -510,6 +510,203 @@ class SavedNewsHandlersTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buttons[1].callback_data, "save:abc")
 
 
+def _morning_settings(**overrides) -> dict:
+    data = {
+        "enabled": False,
+        "city": None,
+        "weather_enabled": False,
+        "currency_enabled": False,
+        "last_morning_date": None,
+    }
+    data.update(overrides)
+    return data
+
+
+class FakeEditMessage:
+    def __init__(self, chat_id: int = 7, chat_type: str = "private") -> None:
+        self.chat = SimpleNamespace(id=chat_id, type=chat_type)
+        self.edit_text = AsyncMock()
+        self.answer = AsyncMock()
+
+
+class MorningHandlersTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_morning_command_in_private_chat_shows_settings(self) -> None:
+        message = FakeMessage(user_id=7, text="/morning")
+        settings = _morning_settings(city="Москва")
+        with patch.object(
+            handlers, "get_morning_settings", AsyncMock(return_value=settings)
+        ) as get_mock:
+            await handlers.morning_command(message)
+
+        get_mock.assert_awaited_once_with("7")
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("Утренняя сводка", text)
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+        callbacks = [
+            button.callback_data
+            for row in kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(
+            callbacks,
+            [
+                "morning:toggle",
+                "morning:toggle_weather",
+                "morning:toggle_currency",
+                "morning:city",
+            ],
+        )
+
+    async def test_morning_command_in_group_is_rejected(self) -> None:
+        message = FakeMessage(user_id=7, text="/morning", chat_id=-1001)
+        with patch.object(handlers, "get_morning_settings", AsyncMock()) as get_mock:
+            await handlers.morning_command(message)
+
+        get_mock.assert_not_awaited()
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("личном чате", message.answers[0][0])
+
+    async def test_morning_menu_button_opens_settings(self) -> None:
+        message = FakeMessage(user_id=7, text="☀️ Утренняя сводка")
+        with patch.object(
+            handlers, "get_morning_settings", AsyncMock(return_value=_morning_settings())
+        ):
+            await handlers.handle_morning_button(message)
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("Утренняя сводка", message.answers[0][0])
+
+    async def _run_callback(self, data: str, settings: dict, *, chat_type="private"):
+        callback = SimpleNamespace(
+            from_user=SimpleNamespace(id=7),
+            data=data,
+            message=FakeEditMessage(chat_id=7 if chat_type == "private" else -1001, chat_type=chat_type),
+            answer=AsyncMock(),
+        )
+        state = AsyncMock()
+        with patch.object(
+            handlers, "get_morning_settings", AsyncMock(return_value=settings)
+        ), patch.object(
+            handlers, "update_morning_settings", AsyncMock(return_value=settings)
+        ) as update_mock:
+            await handlers.handle_morning_callback(callback, state)
+        return callback, state, update_mock
+
+    async def test_morning_callback_toggles_flag(self) -> None:
+        callback, _, update_mock = await self._run_callback(
+            "morning:toggle", _morning_settings(enabled=False)
+        )
+        update_mock.assert_awaited_once_with("7", enabled=True)
+        callback.message.edit_text.assert_awaited_once()
+        self.assertEqual(callback.answer.await_args.args, ("Сохранено",))
+
+    async def test_morning_callback_weather_requires_city(self) -> None:
+        callback, _, update_mock = await self._run_callback(
+            "morning:toggle_weather", _morning_settings(city=None)
+        )
+        update_mock.assert_not_awaited()
+        callback.message.edit_text.assert_not_awaited()
+        self.assertEqual(callback.answer.await_args.kwargs["show_alert"], True)
+        self.assertIn("Сначала выберите город", callback.answer.await_args.args[0])
+
+    async def test_morning_callback_weather_with_city(self) -> None:
+        _, _, update_mock = await self._run_callback(
+            "morning:toggle_weather", _morning_settings(city="Москва", weather_enabled=False)
+        )
+        update_mock.assert_awaited_once_with("7", weather_enabled=True)
+
+    async def test_morning_callback_currency(self) -> None:
+        _, _, update_mock = await self._run_callback(
+            "morning:toggle_currency", _morning_settings(currency_enabled=False)
+        )
+        update_mock.assert_awaited_once_with("7", currency_enabled=True)
+
+    async def test_morning_callback_city_asks_for_input(self) -> None:
+        callback, state, update_mock = await self._run_callback(
+            "morning:city", _morning_settings()
+        )
+        state.set_state.assert_awaited_once_with(handlers.MorningForm.waiting_for_city)
+        callback.message.answer.assert_awaited_once()
+        self.assertIn("Введите название города", callback.message.answer.await_args.args[0])
+        self.assertEqual(callback.answer.await_args.args, ())
+        update_mock.assert_not_awaited()
+
+    async def test_morning_callback_in_group_is_rejected(self) -> None:
+        callback, state, update_mock = await self._run_callback(
+            "morning:toggle", _morning_settings(), chat_type="supergroup"
+        )
+        update_mock.assert_not_awaited()
+        state.set_state.assert_not_awaited()
+        self.assertIn("только в личном чате", callback.answer.await_args.args[0])
+
+    async def test_morning_city_input_saves_resolved_city(self) -> None:
+        message = FakeMessage(user_id=7, text="  Казань ")
+        state = AsyncMock()
+        location = {"label": "Казань, Россия", "latitude": 55.79, "longitude": 49.12}
+        updated = _morning_settings(city="Казань, Россия")
+        with patch.object(
+            handlers, "resolve_city", AsyncMock(return_value=location)
+        ) as resolve_mock, patch.object(
+            handlers, "update_morning_settings", AsyncMock(return_value=updated)
+        ) as update_mock:
+            await handlers.handle_morning_city_input(message, state)
+
+        resolve_mock.assert_awaited_once_with("Казань")
+        update_mock.assert_awaited_once_with("7", city="Казань, Россия")
+        state.clear.assert_awaited_once()
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("Город сохранён", text)
+        self.assertIn("Казань, Россия", text)
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+
+    async def test_morning_city_input_not_found_keeps_state(self) -> None:
+        message = FakeMessage(user_id=7, text="Атлантида-12345")
+        state = AsyncMock()
+        with patch.object(
+            handlers, "resolve_city", AsyncMock(return_value=None)
+        ), patch.object(handlers, "update_morning_settings", AsyncMock()) as update_mock:
+            await handlers.handle_morning_city_input(message, state)
+
+        update_mock.assert_not_awaited()
+        state.clear.assert_not_awaited()
+        self.assertIn("Не удалось найти город", message.answers[0][0])
+
+    async def test_morning_city_input_back_or_slash_cancels(self) -> None:
+        for text in ("🔙 Назад", "/cancel"):
+            with self.subTest(text=text):
+                message = FakeMessage(user_id=7, text=text)
+                state = AsyncMock()
+                with patch.object(handlers, "resolve_city", AsyncMock()) as resolve_mock:
+                    await handlers.handle_morning_city_input(message, state)
+                resolve_mock.assert_not_awaited()
+                state.clear.assert_awaited_once()
+                self.assertEqual(len(message.answers), 1)
+                self.assertIn("reply_markup", message.answers[0][1])
+
+    async def test_morning_keyboard_and_main_menu_include_entry(self) -> None:
+        from keyboards import main_menu, morning_settings_menu
+
+        labels = [
+            button.text for row in main_menu().keyboard for button in row
+        ]
+        self.assertIn("☀️ Утренняя сводка", labels)
+        markup = morning_settings_menu(
+            {"enabled": True, "city": "Очень длинное название города " * 3,
+             "weather_enabled": False, "currency_enabled": True}
+        )
+        buttons = [button for row in markup.inline_keyboard for button in row]
+        self.assertEqual(buttons[0].text, "Утренняя сводка: Вкл")
+        self.assertEqual(buttons[1].text, "Погода: Выкл")
+        self.assertEqual(buttons[2].text, "Курсы валют: Вкл")
+        self.assertEqual(buttons[3].callback_data, "morning:city")
+        self.assertTrue(buttons[3].text.endswith("…"))
+        self.assertLessEqual(len(buttons[3].text), len("Город: ") + 25)
+        self.assertTrue(
+            all(len(button.callback_data.encode("utf-8")) <= 64 for button in buttons)
+        )
+
+
 class FakeCallback:
     def __init__(self, user_id: int, data: str, message: FakeMessage) -> None:
         self.from_user = SimpleNamespace(id=user_id)

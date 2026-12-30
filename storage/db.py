@@ -86,6 +86,23 @@ SCHEMA_MIGRATIONS = (
             """,
         ),
     ),
+    (
+        5,
+        "morning_digest_settings",
+        (
+            """
+            CREATE TABLE IF NOT EXISTS morning_settings (
+                user_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                city TEXT,
+                weather_enabled INTEGER NOT NULL DEFAULT 0,
+                currency_enabled INTEGER NOT NULL DEFAULT 0,
+                last_morning_date TEXT,
+                updated_at TIMESTAMP
+            )
+            """,
+        ),
+    ),
 )
 
 SCHEMA_STATEMENTS = (
@@ -623,6 +640,110 @@ async def remove_saved_news(user_id: str, token: str) -> bool:
         (str(user_id), str(token)),
     )
     return rowcount > 0
+
+
+DEFAULT_MORNING_SETTINGS = {
+    "enabled": False,
+    "city": None,
+    "weather_enabled": False,
+    "currency_enabled": False,
+    "last_morning_date": None,
+}
+
+_MORNING_COLUMNS = (
+    "enabled, city, weather_enabled, currency_enabled, last_morning_date"
+)
+
+
+def _morning_from_row(row) -> dict:
+    enabled, city, weather_enabled, currency_enabled, last_morning_date = row
+    return {
+        "enabled": bool(enabled),
+        "city": city,
+        "weather_enabled": bool(weather_enabled),
+        "currency_enabled": bool(currency_enabled),
+        "last_morning_date": last_morning_date,
+    }
+
+
+async def get_morning_settings(user_id: str) -> dict:
+    query = f"SELECT {_MORNING_COLUMNS} FROM morning_settings WHERE user_id = ?"
+    params = (str(user_id),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                row = await (await conn.execute(query, params)).fetchone()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return dict(DEFAULT_MORNING_SETTINGS)
+    if not row:
+        return dict(DEFAULT_MORNING_SETTINGS)
+    return _morning_from_row(row)
+
+
+async def update_morning_settings(user_id: str, **updates) -> dict:
+    enabled = updates.get("enabled")
+    enabled_value = int(bool(enabled)) if enabled is not None else None
+    city = updates.get("city")
+    weather_enabled = updates.get("weather_enabled")
+    weather_value = int(bool(weather_enabled)) if weather_enabled is not None else None
+    currency_enabled = updates.get("currency_enabled")
+    currency_value = (
+        int(bool(currency_enabled)) if currency_enabled is not None else None
+    )
+
+    await _execute_write(
+        f"""
+        INSERT INTO morning_settings (
+            user_id, {_MORNING_COLUMNS}, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            enabled = COALESCE(?, morning_settings.enabled),
+            city = COALESCE(?, morning_settings.city),
+            weather_enabled = COALESCE(?, morning_settings.weather_enabled),
+            currency_enabled = COALESCE(?, morning_settings.currency_enabled),
+            updated_at = excluded.updated_at
+        """,
+        (
+            str(user_id),
+            enabled_value if enabled_value is not None else 0,
+            city,
+            weather_value if weather_value is not None else 0,
+            currency_value if currency_value is not None else 0,
+            None,
+            _utc_now(),
+            enabled_value,
+            city,
+            weather_value,
+            currency_value,
+        ),
+    )
+    return await get_morning_settings(user_id)
+
+
+async def set_morning_date(user_id: str, date_str: str | None) -> None:
+    await _execute_write(
+        "UPDATE morning_settings SET last_morning_date = ? WHERE user_id = ?",
+        (date_str, str(user_id)),
+    )
+
+
+async def get_morning_digest_chat_ids() -> list[str]:
+    query = "SELECT user_id FROM morning_settings WHERE enabled = 1 ORDER BY user_id"
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return []
+    return [str(row[0]) for row in rows if row[0] is not None]
 
 
 async def get_auto_delivery_chat_ids() -> list[str]:

@@ -16,6 +16,7 @@ from parser import (
     add_mute,
     add_user_source,
     get_follows,
+    get_morning_settings,
     get_mutes,
     get_preferences,
     get_saved_news,
@@ -28,7 +29,9 @@ from parser import (
     remove_mute,
     remove_saved_news,
     remove_user_source,
+    resolve_city,
     save_news_from_token,
+    update_morning_settings,
     update_preferences,
 )
 from keyboards import (
@@ -36,6 +39,7 @@ from keyboards import (
     feed_settings_menu,
     main_menu,
     manage_sources_menu,
+    morning_settings_menu,
     saved_news_keyboard,
     sources_menu,
     user_sources_menu,
@@ -50,6 +54,8 @@ from storage.db import (
 )
 from formatters import (
     format_digest_messages,
+    format_morning_city_saved_text,
+    format_morning_settings_text,
     format_news_batch,
     format_saved_news_messages,
 )
@@ -154,6 +160,10 @@ class SourceForm(StatesGroup):
     waiting_for_source_name = State()
     waiting_for_source_url = State()
     waiting_source_to_remove = State()
+
+
+class MorningForm(StatesGroup):
+    waiting_for_city = State()
 
 @router.message(Command("start"))
 async def start(message: Message):
@@ -313,6 +323,72 @@ async def _send_saved_news(message: Message, user_id: str) -> None:
 @router.message(Command("saved"))
 async def saved_command(message: Message):
     await _send_saved_news(message, str(message.from_user.id))
+
+
+def _is_private_chat(chat, user_id=None) -> bool:
+    chat_type = getattr(chat, "type", None)
+    if chat_type:
+        return chat_type == "private"
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        return True
+    try:
+        return int(chat_id) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+async def _send_morning_settings(message: Message) -> None:
+    user_id = str(message.from_user.id)
+    settings = await get_morning_settings(user_id)
+    await message.answer(
+        format_morning_settings_text(settings),
+        parse_mode="HTML",
+        reply_markup=morning_settings_menu(settings),
+    )
+
+
+@router.message(Command("morning"))
+async def morning_command(message: Message):
+    if not _is_private_chat(getattr(message, "chat", None), message.from_user.id):
+        await message.answer("☀️ Утренняя сводка настраивается в личном чате с ботом.")
+        return
+    await _send_morning_settings(message)
+
+
+@router.message(lambda message: message.text == "☀️ Утренняя сводка")
+async def handle_morning_button(message: Message):
+    await morning_command(message)
+
+
+@router.message(StateFilter(MorningForm.waiting_for_city))
+async def handle_morning_city_input(message: Message, state: FSMContext):
+    user_id = str(message.from_user.id)
+    text = (message.text or "").strip()
+    if text == "🔙 Назад":
+        await state.clear()
+        await message.answer("Возвращаемся в главное меню:", reply_markup=main_menu())
+        return
+    if not text or text.startswith("/"):
+        await state.clear()
+        await message.answer("Выбор города отменён.", reply_markup=main_menu())
+        return
+
+    location = await resolve_city(text)
+    if not location:
+        await message.answer(
+            "❌ Не удалось найти город. Попробуйте другое название, например: Москва.\n"
+            "Чтобы отменить, отправьте «🔙 Назад»."
+        )
+        return
+
+    updated = await update_morning_settings(user_id, city=location["label"])
+    await state.clear()
+    await message.answer(
+        format_morning_city_saved_text(updated),
+        parse_mode="HTML",
+        reply_markup=morning_settings_menu(updated),
+    )
 
 
 @router.message(Command("sources"))
@@ -576,6 +652,51 @@ async def handle_saved_delete(callback: CallbackQuery):
     except Exception as exc:
         logger.warning(f"Не удалось обновить список сохранённых новостей: {exc}")
     await callback.answer("Удалено")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("morning:"))
+async def handle_morning_callback(callback: CallbackQuery, state: FSMContext):
+    message = getattr(callback, "message", None)
+    chat = getattr(message, "chat", None)
+    if not _is_private_chat(chat, callback.from_user.id):
+        await callback.answer("Утренняя сводка доступна только в личном чате", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+    user_id = str(callback.from_user.id)
+    current = await get_morning_settings(user_id)
+
+    if action == "toggle":
+        updated = await update_morning_settings(user_id, enabled=not current.get("enabled"))
+    elif action == "toggle_weather":
+        if not current.get("city"):
+            await callback.answer("Сначала выберите город", show_alert=True)
+            return
+        updated = await update_morning_settings(
+            user_id, weather_enabled=not current.get("weather_enabled")
+        )
+    elif action == "toggle_currency":
+        updated = await update_morning_settings(
+            user_id, currency_enabled=not current.get("currency_enabled")
+        )
+    elif action == "city":
+        await state.set_state(MorningForm.waiting_for_city)
+        await message.answer(
+            "Введите название города, например: Москва.\n"
+            "Чтобы отменить, отправьте «🔙 Назад»."
+        )
+        await callback.answer()
+        return
+    else:
+        await callback.answer("Неизвестное действие")
+        return
+
+    await message.edit_text(
+        format_morning_settings_text(updated),
+        parse_mode="HTML",
+        reply_markup=morning_settings_menu(updated),
+    )
+    await callback.answer("Сохранено")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("prefs:"))

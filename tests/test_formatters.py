@@ -372,5 +372,109 @@ class GroupedFormatTests(unittest.TestCase):
         self.assertEqual(formatters.format_digest_messages([], "Дайджест"), [])
 
 
+class MorningFormatTests(unittest.TestCase):
+    def test_morning_digest_with_news_weather_and_rates(self) -> None:
+        now = datetime(2026, 12, 30, 5, 0, tzinfo=timezone.utc)
+        items = [
+            _item(1, source="Lenta.ru", title="Заголовок <b> & день"),
+            _item(2, source="BBC"),
+        ]
+        weather = {
+            "description": "Небольшой снег",
+            "temperature": -3.4,
+            "apparent": -7.1,
+            "wind_speed": 4.6,
+            "temp_max": 1.0,
+            "temp_min": -6.0,
+        }
+        rates = {
+            "date": "2026-12-30",
+            "usd": {"value": 95.1234, "previous": 94.5},
+            "eur": {"value": 103.25, "previous": 103.25},
+        }
+        text = formatters.format_morning_digest(
+            items, city="Москва", weather=weather, rates=rates, now=now
+        )
+
+        self.assertIn("Доброе утро", text)
+        self.assertIn("30.12", text)
+        self.assertIn("Главное за ночь", text)
+        self.assertEqual(text.count("▪️ "), 2)
+        self.assertNotIn("1. ", text)
+        self.assertNotIn("Заголовок <b>", text)
+        self.assertIn("Заголовок &lt;b&gt; &amp; день", text)
+        self.assertIn("<i>Lenta.ru</i>", text)
+        self.assertIn("Погода · Москва", text)
+        self.assertIn("Небольшой снег, <b>-3°C</b> (ощущается как -7°C)", text)
+        self.assertIn("ветер 5 м/с", text)
+        self.assertIn("днём 1°C, ночью -6°C", text)
+        self.assertIn("Курсы валют ЦБ РФ", text)
+        self.assertIn("USD</b>: 95,12 ₽ (+0,62)", text)
+        self.assertIn("EUR</b>: 103,25 ₽ (без изменений)", text)
+        self.assertIn("/morning", text)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertEqual(text.count("<a href="), text.count("</a>"))
+
+    def test_morning_digest_without_optional_blocks_and_negative_delta(self) -> None:
+        rates = {"usd": {"value": 95.12, "previous": 95.5}}
+        text = formatters.format_morning_digest(
+            [_item(1)], rates=rates, now=datetime(2026, 12, 30, 8, 0)
+        )
+        self.assertIn("Заголовок 1", text)
+        self.assertNotIn("Погода", text)
+        self.assertIn("USD</b>: 95,12 ₽ (−0,38)", text)
+        self.assertNotIn("EUR", text)
+
+    def test_morning_digest_empty_news_and_weather_city_escaped(self) -> None:
+        weather = {"description": "<Ясно>", "temperature": 5}
+        text = formatters.format_morning_digest(
+            [], city="<Город>", weather=weather, rates={"usd": {"value": "bad"}}
+        )
+        self.assertIn("Новостей за ночь не нашлось", text)
+        self.assertIn("&lt;Ясно&gt;, <b>5°C</b>", text)
+        self.assertIn("Погода · &lt;Город&gt;", text)
+        self.assertNotIn("Курсы валют", text)
+
+    def test_morning_digest_drops_long_news_to_fit_limit(self) -> None:
+        items = [_item(i, title="Очень длинный заголовок " * 20) for i in range(1, 8)]
+        weather = {"description": "Ясно" * 20, "temperature": 5, "wind_speed": 3}
+        rates = {
+            "usd": {"value": 95.0, "previous": 94.0},
+            "eur": {"value": 103.0, "previous": 104.0},
+        }
+        with patch.object(formatters, "MAX_MESSAGE_LEN", 900):
+            text = formatters.format_morning_digest(
+                items, city="Москва", weather=weather, rates=rates
+            )
+
+        self.assertLessEqual(len(text), 900)
+        self.assertIn("Погода", text)
+        self.assertIn("USD", text)
+        self.assertEqual(text.count("<a href="), text.count("</a>"))
+        self.assertGreaterEqual(text.count("▪️ "), 1)
+        self.assertLess(text.count("▪️ "), len(items))
+
+    def test_morning_settings_text_escapes_city(self) -> None:
+        text = formatters.format_morning_settings_text(
+            {
+                "enabled": True,
+                "city": "<Москва> & область",
+                "weather_enabled": True,
+                "currency_enabled": False,
+            }
+        )
+        self.assertIn("Утренняя сводка", text)
+        self.assertIn("Сводка: <b>включена</b>", text)
+        self.assertIn("&lt;Москва&gt; &amp; область", text)
+        self.assertNotIn("<Москва>", text)
+        self.assertIn("Погода: <b>включена</b>", text)
+        self.assertIn("Курсы валют: <b>выключена</b>", text)
+
+        saved = formatters.format_morning_city_saved_text(
+            {"city": "<Город>", "enabled": False}
+        )
+        self.assertIn("Город сохранён: <b>&lt;Город&gt;</b>", saved)
+
+
 if __name__ == "__main__":
     unittest.main()

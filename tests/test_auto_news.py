@@ -78,12 +78,14 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
              ), \
              patch.object(parser_module, "remember_news_item", AsyncMock(return_value="tok123")) as remember_mock, \
              patch.object(parser_module, "deliver_follow_matches", AsyncMock()) as follow_mock, \
+             patch.object(parser_module, "deliver_morning_digests", AsyncMock()) as morning_mock, \
              patch.object(parser_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await parser_module.send_auto_news(bot)
         self.last_auto_mock = auto_mock
         self.last_slot_mock = slot_mock
         self.last_follow_mock = follow_mock
+        self.last_morning_mock = morning_mock
         self.last_remember_mock = remember_mock
         return mark_mock
 
@@ -240,6 +242,16 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         )
 
         self.last_follow_mock.assert_awaited_once()
+        self.last_morning_mock.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_count, 0)
+
+    async def test_morning_digests_are_checked_even_if_no_auto_chats(self) -> None:
+        bot = AsyncMock()
+        await self._run_one_iteration(
+            bot, _prefs(), general=[_item(1)], chat_ids=[]
+        )
+
+        self.last_morning_mock.assert_awaited_once()
         self.assertEqual(bot.send_message.await_count, 0)
 
     async def test_stream_mode_merges_similar_headlines_into_one_message(self) -> None:

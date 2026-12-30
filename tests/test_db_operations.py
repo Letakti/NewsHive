@@ -173,7 +173,7 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            self.assertEqual(versions, [1, 2, 3, 4])
+            self.assertEqual(versions, [1, 2, 3, 4, 5])
             self.assertIn("auto_delivery_enabled", columns)
             self.assertIn("auto_schedule", columns)
             self.assertIn("last_auto_slot", columns)
@@ -188,7 +188,13 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            for table in ("user_follows", "user_mutes", "news_cache", "saved_news"):
+            for table in (
+                "user_follows",
+                "user_mutes",
+                "news_cache",
+                "saved_news",
+                "morning_settings",
+            ):
                 self.assertIn(table, tables)
 
     async def test_saved_news_lifecycle(self) -> None:
@@ -231,6 +237,46 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await db.remove_saved_news("42", token))
         self.assertEqual(await db.get_saved_news("42"), [])
         self.assertEqual(len(await db.get_saved_news("43")), 1)
+
+    async def test_morning_settings_lifecycle(self) -> None:
+        default = await db.get_morning_settings("42")
+        self.assertEqual(
+            default,
+            {
+                "enabled": False,
+                "city": None,
+                "weather_enabled": False,
+                "currency_enabled": False,
+                "last_morning_date": None,
+            },
+        )
+        self.assertEqual(await db.get_morning_digest_chat_ids(), [])
+
+        updated = await db.update_morning_settings("42", enabled=True)
+        self.assertTrue(updated["enabled"])
+        self.assertFalse(updated["weather_enabled"])
+        self.assertEqual(await db.get_morning_digest_chat_ids(), ["42"])
+
+        await db.update_morning_settings("43", enabled=True, city="Москва")
+        updated = await db.update_morning_settings(
+            "42", city="Санкт-Петербург", weather_enabled=True, currency_enabled=True
+        )
+        self.assertEqual(updated["city"], "Санкт-Петербург")
+        self.assertTrue(updated["weather_enabled"])
+        self.assertTrue(updated["currency_enabled"])
+        self.assertTrue(updated["enabled"])
+        self.assertEqual(await db.get_morning_digest_chat_ids(), ["42", "43"])
+
+        # Повторное включение без явного города не должно затирать город.
+        updated = await db.update_morning_settings("42", enabled=False)
+        self.assertFalse(updated["enabled"])
+        self.assertEqual(updated["city"], "Санкт-Петербург")
+        self.assertEqual(await db.get_morning_digest_chat_ids(), ["43"])
+
+        await db.set_morning_date("43", "2026-12-30")
+        settings_43 = await db.get_morning_settings("43")
+        self.assertEqual(settings_43["last_morning_date"], "2026-12-30")
+        self.assertEqual(await db.get_morning_settings("44"), db.DEFAULT_MORNING_SETTINGS)
 
     async def test_follows_and_mutes_are_isolated_per_chat(self) -> None:
         self.assertEqual(await db.get_user_follows("1"), [])
