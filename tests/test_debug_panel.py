@@ -249,8 +249,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         candidates = [_news(1), _news(2), _news(3)]
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
-             patch.object(parser_module, "get_top_news", AsyncMock(return_value=candidates)) as top_mock, \
-             patch.object(parser_module, "get_general_news", AsyncMock()) as general_mock:
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)) as auto_mock:
             report = await debug_panel.check_auto_deliveries()
 
         self.assertEqual(report["groups_count"], 1)
@@ -265,8 +264,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(group["last_sent_msk"])
         self.assertEqual(group["would_send_messages"], 1)
         self.assertEqual(group["sample_titles"], ["Новость 2", "Новость 3"])
-        top_mock.assert_awaited_once_with("auto_broadcast", limit=9)
-        general_mock.assert_not_awaited()
+        auto_mock.assert_awaited_once_with("-1001", only_top_news=True, limit=9)
 
     async def test_ready_stream_report_with_general_news(self) -> None:
         await db.add_bot_group("-1002")
@@ -280,8 +278,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         candidates = [_news(1), _news(2), _news(3)]
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
-             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock, \
-             patch.object(parser_module, "get_general_news", AsyncMock(return_value=candidates)) as general_mock:
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)) as auto_mock:
             report = await debug_panel.check_auto_deliveries()
 
         group = report["groups"][0]
@@ -290,8 +287,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(group["would_send_messages"], 2)
         self.assertEqual(group["sent_links_count"], 0)
         self.assertIsNone(group["last_sent_msk"])
-        top_mock.assert_not_awaited()
-        general_mock.assert_awaited_once_with(limit=30)
+        auto_mock.assert_awaited_once_with("-1002", only_top_news=False, limit=30)
 
     async def test_quiet_hours_skip_rss_check(self) -> None:
         await db.add_bot_group("-1001")
@@ -304,8 +300,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(23, 30)), \
-             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock, \
-             patch.object(parser_module, "get_general_news", AsyncMock()) as general_mock:
+             patch.object(parser_module, "get_auto_news", AsyncMock()) as auto_mock:
             report = await debug_panel.check_auto_deliveries()
 
         group = report["groups"][0]
@@ -314,8 +309,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(group["fresh_count"])
         self.assertEqual(group["would_send_messages"], 0)
         self.assertEqual(group["sample_titles"], [])
-        top_mock.assert_not_awaited()
-        general_mock.assert_not_awaited()
+        auto_mock.assert_not_awaited()
 
     async def test_no_fresh_links_means_no_fresh(self) -> None:
         await db.add_bot_group("-1001")
@@ -324,7 +318,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         await db.mark_links_sent("-1001", [item["link"] for item in candidates])
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
-             patch.object(parser_module, "get_top_news", AsyncMock(return_value=candidates)):
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)):
             report = await debug_panel.check_auto_deliveries()
 
         group = report["groups"][0]
@@ -339,7 +333,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         await db.update_preferences("-1001", auto_delivery_enabled=True, only_top_news=True)
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
-             patch.object(parser_module, "get_top_news", AsyncMock(side_effect=RuntimeError("boom"))):
+             patch.object(parser_module, "get_auto_news", AsyncMock(side_effect=RuntimeError("boom"))):
             report = await debug_panel.check_auto_deliveries()
 
         group = report["groups"][0]
@@ -359,11 +353,11 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         await db.update_preferences("-1001", auto_delivery_enabled=False)
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
-             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock:
+             patch.object(parser_module, "get_auto_news", AsyncMock()) as auto_mock:
             report = await debug_panel.check_auto_deliveries()
 
         self.assertEqual(report["groups_count"], 0)
-        top_mock.assert_not_awaited()
+        auto_mock.assert_not_awaited()
 
 
 class DebugFormattingTestCase(unittest.TestCase):

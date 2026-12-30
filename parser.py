@@ -227,6 +227,45 @@ async def get_general_news(limit: int = 5) -> list[dict]:
     return all_news[:limit]
 
 
+def _is_private_chat_id(chat_id) -> bool:
+    text = str(chat_id)
+    return text.isdigit() and int(text) > 0
+
+
+async def get_auto_news(
+    chat_id: str, *, only_top_news: bool = True, limit: int = 30
+) -> list[dict]:
+    """Кандидаты авторассылки: свои RSS пользователя (для личных чатов) + стандартные источники."""
+    custom_sources: dict[str, str] = {}
+    if _is_private_chat_id(chat_id):
+        custom_sources = await get_user_sources_for_user(str(chat_id))
+
+    if only_top_news:
+        main_sources = NEWS_CATEGORIES.get("📌 Основные новости", [])
+        standard_sources = {
+            name: NEWS_SOURCES[name] for name in main_sources if name in NEWS_SOURCES
+        }
+    else:
+        standard_sources = dict(NEWS_SOURCES)
+
+    tasks: list = []
+    custom_names = list(custom_sources.keys())
+    for name in custom_names:
+        tasks.append(fetch_feed(custom_sources[name], name))
+    standard_names = list(standard_sources.keys())
+    for name in standard_names:
+        tasks.append(fetch_feed(standard_sources[name], name))
+
+    results = await asyncio.gather(*tasks) if tasks else []
+    custom_results = results[: len(custom_names)]
+    standard_results = results[len(custom_names):]
+    # Свои источники пользователя идут первыми, чтобы не потеряться за стандартной лентой.
+    all_news = _dedupe_news(
+        [item for sublist in (*custom_results, *standard_results) for item in sublist if item]
+    )
+    return all_news[:limit]
+
+
 def _is_quiet_time(quiet_hours: dict, now: datetime | None = None) -> bool:
     if now is None:
         current = now_msk()
@@ -266,9 +305,13 @@ async def send_auto_news(bot: Bot):
                     sent_links = await get_sent_links(chat_id)
 
                     if preferences["only_top_news"]:
-                        candidates = await get_top_news(user_id="auto_broadcast", limit=limit * 2 + 5)
+                        candidates = await get_auto_news(
+                            chat_id, only_top_news=True, limit=limit * 2 + 5
+                        )
                     else:
-                        candidates = await get_general_news(limit=30)
+                        candidates = await get_auto_news(
+                            chat_id, only_top_news=False, limit=30
+                        )
 
                     fresh = [item for item in candidates if item.get("link") not in sent_links][:limit]
                     if not fresh:

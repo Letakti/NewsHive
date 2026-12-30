@@ -155,6 +155,66 @@ class NewsGettersReturnDataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(links), len(set(links)))
         self.assertTrue(all(isinstance(item, dict) for item in result))
 
+    async def test_get_auto_news_includes_user_custom_sources(self) -> None:
+        top_url = parser_module.NEWS_SOURCES["Lenta.ru (Главное)"]
+
+        async def fake_fetch(url, source):
+            if url == "https://my.example/rss":
+                return [
+                    _item(1, "Мой источник", link="https://my.example/1"),
+                    _item(2, "Мой источник", link="https://dup.example/item"),
+                ]
+            if url == top_url:
+                return [
+                    _item(3, "Lenta.ru (Главное)", link="https://dup.example/item"),
+                    _item(4, "Lenta.ru (Главное)", link="https://lenta.example/2"),
+                ]
+            return []
+
+        with patch.object(
+            parser_module,
+            "get_user_sources_for_user",
+            AsyncMock(return_value={"Мой источник": "https://my.example/rss"}),
+        ) as custom_mock, patch.object(parser_module, "fetch_feed", side_effect=fake_fetch):
+            result = await parser_module.get_auto_news("42", only_top_news=True, limit=10)
+
+        custom_mock.assert_awaited_once_with("42")
+        self.assertEqual(
+            [item["link"] for item in result],
+            [
+                "https://my.example/1",
+                "https://dup.example/item",
+                "https://lenta.example/2",
+            ],
+        )
+        self.assertEqual(result[0]["source"], "Мой источник")
+
+    async def test_get_auto_news_does_not_fetch_custom_sources_for_group(self) -> None:
+        async def fake_fetch(url, source):
+            return [_item(1, source, link="https://example.com/1")]
+
+        with patch.object(
+            parser_module, "get_user_sources_for_user", AsyncMock(return_value={"Мой": "https://my/rss"})
+        ) as custom_mock, patch.object(parser_module, "fetch_feed", side_effect=fake_fetch):
+            result = await parser_module.get_auto_news("-1001", only_top_news=False, limit=10)
+
+        custom_mock.assert_not_awaited()
+        self.assertEqual(len(result), 1)
+
+    async def test_get_auto_news_uses_all_standard_sources_when_not_only_top(self) -> None:
+        seen_urls = []
+
+        async def fake_fetch(url, source):
+            seen_urls.append(url)
+            return []
+
+        with patch.object(
+            parser_module, "get_user_sources_for_user", AsyncMock(return_value={})
+        ), patch.object(parser_module, "fetch_feed", side_effect=fake_fetch):
+            await parser_module.get_auto_news("42", only_top_news=False, limit=30)
+
+        self.assertEqual(set(seen_urls), set(parser_module.NEWS_SOURCES.values()))
+
     async def test_get_random_news_returns_dicts(self) -> None:
         async def fake_fetch(url, source):
             return [_item(1, source), _item(2, source)]

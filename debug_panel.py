@@ -176,11 +176,10 @@ def _format_hour(value, default: int) -> str:
 
 async def check_auto_deliveries() -> dict:
     """Сухой прогон авторассылки: чаты с включенной рассылкой, настройки, тихие часы и что уйдёт при следующем цикле."""
-    from parser import _is_quiet_time, get_general_news, get_preferences, get_top_news
+    from parser import _is_quiet_time, get_auto_news, get_preferences
 
     current = _current_msk()
     group_ids = await db.get_auto_delivery_chat_ids()
-    candidate_cache: dict[tuple[bool, int], list[dict]] = {}
     groups_report: list[dict] = []
 
     for chat_id in group_ids:
@@ -212,16 +211,16 @@ async def check_auto_deliveries() -> dict:
         }
 
         if not quiet_now:
-            cache_key = (bool(preferences["only_top_news"]), int(limit))
             try:
-                if cache_key not in candidate_cache:
-                    if preferences["only_top_news"]:
-                        candidate_cache[cache_key] = await get_top_news(
-                            "auto_broadcast", limit=limit * 2 + 5
-                        )
-                    else:
-                        candidate_cache[cache_key] = await get_general_news(limit=30)
-                candidates = candidate_cache.get(cache_key) or []
+                if preferences["only_top_news"]:
+                    candidates = await get_auto_news(
+                        chat_id, only_top_news=True, limit=limit * 2 + 5
+                    )
+                else:
+                    candidates = await get_auto_news(
+                        chat_id, only_top_news=False, limit=30
+                    )
+                candidates = candidates or []
                 sent_links = await db.get_sent_links(chat_id)
                 fresh = [
                     item for item in candidates if item.get("link") not in sent_links
