@@ -3,6 +3,10 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    LinkPreviewOptions,
     Message,
     ReplyKeyboardRemove,
 )
@@ -31,12 +35,14 @@ from parser import (
     remove_user_source,
     resolve_city,
     save_news_from_token,
+    search_news_for_user,
     update_morning_settings,
     update_preferences,
 )
 from keyboards import (
     categories_menu,
     feed_settings_menu,
+    inline_news_keyboard,
     main_menu,
     manage_sources_menu,
     morning_settings_menu,
@@ -49,11 +55,13 @@ from logger import logger  # Импортируем логер
 from storage.db import (
     add_bot_group,
     get_user_sources_for_user,
+    news_token,
     remember_user,
     remove_bot_group,
 )
 from formatters import (
     format_digest_messages,
+    format_inline_news,
     format_morning_city_saved_text,
     format_morning_settings_text,
     format_news_batch,
@@ -389,6 +397,48 @@ async def handle_morning_city_input(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=morning_settings_menu(updated),
     )
+
+
+@router.inline_query()
+async def inline_news_query(inline_query: InlineQuery):
+    """Инлайн-поиск: @бот запрос — результаты можно отправить в любой чат."""
+    query_text = (inline_query.query or "").strip()
+    user_id = str(inline_query.from_user.id)
+    try:
+        items = await search_news_for_user(user_id, query_text, limit=10)
+    except Exception as exc:
+        logger.error(f"Ошибка инлайн-поиска для {user_id}: {exc}")
+        items = []
+
+    results: list[InlineQueryResultArticle] = []
+    seen_ids: set[str] = set()
+    for item in items:
+        link = str(item.get("link") or "").strip()
+        if not link:
+            continue
+        formatted = format_inline_news(item)
+        base_id = news_token(link) or f"news-{len(results)}"
+        result_id = base_id
+        suffix = 1
+        while result_id in seen_ids:
+            result_id = f"{base_id[:12]}-{suffix}"[:64]
+            suffix += 1
+        seen_ids.add(result_id)
+        results.append(
+            InlineQueryResultArticle(
+                id=result_id,
+                title=formatted["title"],
+                description=formatted["description"],
+                input_message_content=InputTextMessageContent(
+                    message_text=formatted["message_text"],
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=False),
+                ),
+                reply_markup=inline_news_keyboard(link),
+            )
+        )
+
+    await inline_query.answer(results, cache_time=300, is_personal=True)
 
 
 @router.message(Command("sources"))

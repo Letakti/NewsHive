@@ -1,4 +1,6 @@
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from urllib.parse import urlparse
+
 from config import NEWS_SOURCES, NEWS_CATEGORIES
 from parser import (
     SCHEDULE_LABELS,
@@ -28,6 +30,17 @@ def stream_news_keyboard(link: str, save_token: str | None = None) -> InlineKeyb
         )
     buttons.append(InlineKeyboardButton(text="Скрыть", callback_data="hide:auto"))
     return InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+
+def inline_news_keyboard(link: str) -> InlineKeyboardMarkup | None:
+    """Кнопка «Читать» под сообщением, отправленным через инлайн-режим."""
+    value = str(link or "").strip()
+    parsed = urlparse(value)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Читать", url=value)]]
+    )
 
 
 def saved_news_keyboard(items: list[dict]) -> InlineKeyboardMarkup | None:

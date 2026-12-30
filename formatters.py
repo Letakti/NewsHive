@@ -408,6 +408,27 @@ def format_morning_settings_text(settings: dict | None) -> str:
     )
 
 
+def format_inline_news(item: dict) -> dict:
+    """Данные для инлайн-результата: простой текст заголовка/описания и HTML-карточка."""
+    title = _truncate_text(_one_line(item.get("title")) or "Без названия", 100)
+    source = _truncate_text(_one_line(item.get("source") or ""), 40)
+    summary = _truncate_text(str(item.get("summary") or ""), 100)
+    if source and summary:
+        description = f"{source} — {summary}"
+    elif source:
+        description = source
+    elif summary:
+        description = summary
+    else:
+        description = "Без описания"
+    related = item.get("related")
+    return {
+        "title": title,
+        "description": _truncate_text(_one_line(description), 128),
+        "message_text": format_stream_news(item, related=related),
+    }
+
+
 def format_morning_city_saved_text(settings: dict | None) -> str:
     data = settings or {}
     city = _escape_truncated(_one_line(data.get("city") or ""), 80)

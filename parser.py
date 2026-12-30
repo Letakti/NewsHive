@@ -3,6 +3,7 @@ import calendar
 import html
 import random
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -75,6 +76,10 @@ KEYWORD_MAX_LEN = 100
 MORNING_DIGEST_WINDOW_HOURS = 4
 OVERNIGHT_HOURS = 12
 MORNING_NEWS_LIMIT = 5
+INLINE_CACHE_TTL_SECONDS = 300
+INLINE_CACHE_MAX_USERS = 200
+INLINE_RESULTS_LIMIT = 10
+_INLINE_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 DEFAULT_PREFERENCES = {
     "delivery_mode": "stream",
@@ -365,6 +370,66 @@ async def get_auto_news(
         [item for sublist in (*custom_results, *standard_results) for item in sublist if item]
     )
     return all_news[:limit]
+
+
+def clear_inline_cache() -> None:
+    """Сбрасывает кэш новостей для инлайн-поиска (используется в тестах и при нужде)."""
+    _INLINE_CACHE.clear()
+
+
+async def _get_inline_candidates(user_id: str) -> list[dict]:
+    key = str(user_id)
+    now = time.monotonic()
+    cached = _INLINE_CACHE.get(key)
+    if cached is not None and now - cached[0] < INLINE_CACHE_TTL_SECONDS:
+        return list(cached[1])
+
+    candidates = await get_auto_news(key, only_top_news=False, limit=200)
+    valid = [
+        item
+        for item in (candidates or [])
+        if isinstance(item, dict) and str(item.get("link") or "").strip()
+    ]
+    if len(_INLINE_CACHE) >= INLINE_CACHE_MAX_USERS:
+        _INLINE_CACHE.clear()
+    _INLINE_CACHE[key] = (now, valid)
+    return list(valid)
+
+
+async def search_news_for_user(
+    user_id: str, query: str, limit: int = INLINE_RESULTS_LIMIT
+) -> list[dict]:
+    """Поиск новостей по заголовку и описанию среди источников пользователя.
+
+    Пустой запрос возвращает последние доступные новости. Несколько слов ищутся
+    по принципу «все слова встречаются» (без учёта регистра и ё/е).
+    """
+    try:
+        limit = max(1, min(50, int(limit)))
+    except (TypeError, ValueError):
+        limit = INLINE_RESULTS_LIMIT
+
+    candidates = await _get_inline_candidates(str(user_id))
+    tokens = [
+        token.strip(".,!?;:\"'«»()[]{}")
+        for token in normalize_keyword(query).split()
+    ]
+    tokens = [token for token in tokens if token]
+    if not tokens:
+        return candidates[:limit]
+
+    scored: list[tuple[int, int, dict]] = []
+    for index, item in enumerate(candidates):
+        title_text = normalize_keyword(item.get("title") or "")
+        summary_text = normalize_keyword(item.get("summary") or "")
+        combined = f"{title_text} {summary_text}"
+        if not all(token in combined for token in tokens):
+            continue
+        score = sum(3 if token in title_text else 1 for token in tokens)
+        scored.append((score, index, item))
+
+    scored.sort(key=lambda entry: (-entry[0], entry[1]))
+    return [item for _, _, item in scored[:limit]]
 
 
 def normalize_keyword(value: str) -> str:
