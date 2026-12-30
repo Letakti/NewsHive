@@ -236,6 +236,96 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         self.last_follow_mock.assert_awaited_once()
         self.assertEqual(bot.send_message.await_count, 0)
 
+    async def test_stream_mode_merges_similar_headlines_into_one_message(self) -> None:
+        bot = AsyncMock()
+        first = _item(1, source="Lenta.ru")
+        first["title"] = "Курс доллара вырос до 95 рублей"
+        duplicate = _item(2, source="BBC")
+        duplicate["title"] = "Курс доллара вырос до 95 рублей на торгах"
+        other = _item(3, source="RIA")
+        other["title"] = "Погода в Москве 30 декабря"
+        mark_mock = await self._run_one_iteration(
+            bot, _prefs(max_items=5), general=[first, duplicate, other]
+        )
+
+        self.assertEqual(bot.send_message.await_count, 2)
+        merged = bot.send_message.await_args_list[0].kwargs
+        self.assertIn("Курс доллара вырос до 95 рублей", merged["text"])
+        self.assertIn(first["link"], merged["text"])
+        self.assertIn(duplicate["link"], merged["text"])
+        self.assertIn("Ещё по теме", merged["text"])
+        self.assertIn(">BBC</a>", merged["text"])
+        self.assertEqual(
+            merged["reply_markup"].inline_keyboard[0][0].url, first["link"]
+        )
+        self.assertIn("Погода в Москве", bot.send_message.await_args_list[1].kwargs["text"])
+        self.assertEqual(
+            [call.args for call in mark_mock.await_args_list],
+            [
+                ("-1001", [first["link"], duplicate["link"]]),
+                ("-1001", [other["link"]]),
+            ],
+        )
+
+    async def test_digest_mode_merges_similar_headlines_into_one_bullet(self) -> None:
+        bot = AsyncMock()
+        first = _item(1, source="Lenta.ru")
+        first["title"] = "Курс доллара вырос до 95 рублей"
+        duplicate = _item(2, source="BBC")
+        duplicate["title"] = "Курс доллара вырос до 95 рублей на торгах"
+        other = _item(3, source="RIA")
+        other["title"] = "Погода в Москве 30 декабря"
+        mark_mock = await self._run_one_iteration(
+            bot,
+            _prefs(delivery_mode="digest", max_items=5),
+            general=[first, duplicate, other],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        text = bot.send_message.await_args.kwargs["text"]
+        self.assertEqual(text.count("▪️ "), 2)
+        self.assertEqual(text.count("Курс доллара вырос до 95 рублей"), 1)
+        self.assertIn(duplicate["link"], text)
+        self.assertIn(">BBC</a>", text)
+        mark_mock.assert_awaited_once_with(
+            "-1001", [first["link"], duplicate["link"], other["link"]]
+        )
+
+    async def test_story_with_any_sent_link_is_not_resent(self) -> None:
+        bot = AsyncMock()
+        first = _item(1, source="Lenta.ru")
+        first["title"] = "Курс доллара вырос до 95 рублей"
+        duplicate = _item(2, source="BBC")
+        duplicate["title"] = "Курс доллара вырос до 95 рублей на торгах"
+        other = _item(3, source="RIA")
+        other["title"] = "Погода в Москве 30 декабря"
+        await self._run_one_iteration(
+            bot,
+            _prefs(max_items=5),
+            general=[first, duplicate, other],
+            sent_links=[duplicate["link"]],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Погода в Москве", bot.send_message.await_args.kwargs["text"])
+        self.assertNotIn("Курс доллара", bot.send_message.await_args.kwargs["text"])
+
+    async def test_limit_counts_stories_not_merged_links(self) -> None:
+        bot = AsyncMock()
+        first = _item(1, source="Lenta.ru")
+        first["title"] = "Курс доллара вырос до 95 рублей"
+        duplicate = _item(2, source="BBC")
+        duplicate["title"] = "Курс доллара вырос до 95 рублей на торгах"
+        other = _item(3, source="RIA")
+        other["title"] = "Погода в Москве 30 декабря"
+        mark_mock = await self._run_one_iteration(
+            bot, _prefs(max_items=1), general=[first, duplicate, other]
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn(duplicate["link"], bot.send_message.await_args.kwargs["text"])
+        mark_mock.assert_awaited_once_with("-1001", [first["link"], duplicate["link"]])
+
 
 class AutoScheduleTests(unittest.IsolatedAsyncioTestCase):
     def test_current_auto_slot_hourly(self) -> None:

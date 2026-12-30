@@ -11,6 +11,7 @@ import feedparser
 from aiogram import Bot
 from aiogram.types import LinkPreviewOptions
 
+from clustering import cluster_news, collapse_news_clusters
 from config import AUTO_CHECK_INTERVAL, NEWS_CATEGORIES, NEWS_SOURCES
 from formatters import (
     MSK_TZ,
@@ -253,7 +254,9 @@ async def get_random_news(user_id: str) -> list[dict]:
     tasks = [fetch_feed(url, name) for name, url in all_sources.items()]
     results = await asyncio.gather(*tasks)
 
-    all_news = _dedupe_news([news for sublist in results for news in sublist if news])
+    all_news = collapse_news_clusters(
+        _dedupe_news([news for sublist in results for news in sublist if news])
+    )
     return random.sample(all_news, min(5, len(all_news)))
 
 
@@ -282,7 +285,9 @@ async def get_latest_news(user_id: str, source: str, is_category: bool = False) 
 
         tasks = [fetch_feed(url, name) for name, url in targets]
         results = await asyncio.gather(*tasks)
-        all_news = _dedupe_news([item for sublist in results for item in sublist])
+        all_news = collapse_news_clusters(
+            _dedupe_news([item for sublist in results for item in sublist])
+        )
         return all_news[:5]
 
     all_sources = await get_user_sources(user_id)
@@ -290,13 +295,15 @@ async def get_latest_news(user_id: str, source: str, is_category: bool = False) 
     if not url:
         return []
 
-    return await fetch_feed(url, source)
+    return collapse_news_clusters(await fetch_feed(url, source))
 
 
 async def get_general_news(limit: int = 5) -> list[dict]:
     tasks = [fetch_feed(url, name) for name, url in NEWS_SOURCES.items()]
     results = await asyncio.gather(*tasks)
-    all_news = _dedupe_news([item for sublist in results for item in sublist if item])
+    all_news = collapse_news_clusters(
+        _dedupe_news([item for sublist in results for item in sublist if item])
+    )
     random.shuffle(all_news)
     return all_news[:limit]
 
@@ -402,6 +409,40 @@ async def get_mutes(chat_id: str) -> list[str]:
     return await db_get_user_mutes(str(chat_id))
 
 
+def select_fresh_story_clusters(
+    candidates: list[dict],
+    sent_links: set[str],
+    muted_words: list[str] | None = None,
+) -> list[list[dict]]:
+    """Склеивает дубли и оставляет только новые сюжеты без стоп-слов.
+
+    Если хотя бы одна ссылка сюжета уже отправлялась, весь сюжет считается
+    доставленным. Заголовки без пары возвращаются как отдельные группы из одного элемента.
+    """
+    fresh: list[list[dict]] = []
+    muted = muted_words or []
+    for cluster in cluster_news(candidates):
+        links = [str(item.get("link") or "") for item in cluster if item.get("link")]
+        if not links:
+            continue
+        if any(link in sent_links for link in links):
+            continue
+        visible = [item for item in cluster if not is_muted_news(item, muted)]
+        if not visible:
+            continue
+        fresh.append(visible)
+    return fresh
+
+
+def representative_item(cluster: list[dict]) -> dict:
+    primary = dict(cluster[0])
+    if len(cluster) > 1:
+        primary["related"] = cluster[1:]
+    else:
+        primary.pop("related", None)
+    return primary
+
+
 async def deliver_follow_matches(bot: Bot, now: datetime | None = None) -> int:
     """Рассылает свежие новости, совпавшие с подписками на слова. Возвращает число отправленных."""
     from keyboards import stream_news_keyboard
@@ -419,26 +460,39 @@ async def deliver_follow_matches(bot: Bot, now: datetime | None = None) -> int:
             )
             sent_links = await get_sent_links(chat_id)
             delivered_here = 0
-            for item in candidates:
+            for cluster in cluster_news(candidates):
                 if delivered_here >= FOLLOW_MAX_MESSAGES_PER_CHECK:
                     break
-                link = item.get("link")
-                if not link or link in sent_links:
+                links = [
+                    str(item.get("link") or "")
+                    for item in cluster
+                    if item.get("link")
+                ]
+                if not links or any(link in sent_links for link in links):
                     continue
-                if is_muted_news(item, muted_words):
+                visible = [
+                    item for item in cluster if not is_muted_news(item, muted_words)
+                ]
+                if not visible:
                     continue
-                matched_word = find_follow_word(item, words)
+                matched_word = None
+                for item in visible:
+                    matched_word = find_follow_word(item, words)
+                    if matched_word:
+                        break
                 if not matched_word:
                     continue
+                primary = visible[0]
+                related = visible[1:]
                 await bot.send_message(
                     chat_id=chat_id,
-                    text=format_follow_match(item, matched_word),
+                    text=format_follow_match(primary, matched_word, related=related),
                     parse_mode="HTML",
                     link_preview_options=LinkPreviewOptions(is_disabled=False),
-                    reply_markup=stream_news_keyboard(link),
+                    reply_markup=stream_news_keyboard(primary["link"]),
                 )
-                await mark_links_sent(chat_id, [link])
-                sent_links.add(link)
+                await mark_links_sent(chat_id, links)
+                sent_links.update(links)
                 delivered_here += 1
                 sent_total += 1
         except Exception as e:
@@ -502,36 +556,46 @@ async def send_auto_news(bot: Bot):
                             chat_id, only_top_news=False, limit=30
                         )
 
-                    fresh = [
-                        item
-                        for item in candidates
-                        if item.get("link") not in sent_links
-                        and not is_muted_news(item, muted_words)
-                    ][:limit]
-                    if not fresh:
+                    fresh_clusters = select_fresh_story_clusters(
+                        candidates, sent_links, muted_words
+                    )[:limit]
+                    if not fresh_clusters:
                         logger.info(f"Авторассылка пропущена для {chat_id}: нет новых новостей")
                         await mark_auto_slot(chat_id, slot)
                         continue
 
                     if preferences["delivery_mode"] == "digest":
-                        for text in format_digest_messages(fresh, "🗞 Дайджест новостей"):
+                        digest_items = [
+                            representative_item(cluster) for cluster in fresh_clusters
+                        ]
+                        for text in format_digest_messages(digest_items, "🗞 Дайджест новостей"):
                             await bot.send_message(
                                 chat_id=chat_id,
                                 text=text,
                                 parse_mode="HTML",
                                 disable_web_page_preview=True,
                             )
-                        await mark_links_sent(chat_id, [item["link"] for item in fresh])
+                        all_links = [
+                            item["link"]
+                            for cluster in fresh_clusters
+                            for item in cluster
+                            if item.get("link")
+                        ]
+                        await mark_links_sent(chat_id, all_links)
                     else:
-                        for item in fresh:
+                        for cluster in fresh_clusters:
+                            primary = cluster[0]
                             await bot.send_message(
                                 chat_id=chat_id,
-                                text=format_stream_news(item),
+                                text=format_stream_news(primary, related=cluster[1:]),
                                 parse_mode="HTML",
                                 link_preview_options=LinkPreviewOptions(is_disabled=False),
-                                reply_markup=stream_news_keyboard(item["link"]),
+                                reply_markup=stream_news_keyboard(primary["link"]),
                             )
-                            await mark_links_sent(chat_id, [item["link"]])
+                            await mark_links_sent(
+                                chat_id,
+                                [item["link"] for item in cluster if item.get("link")],
+                            )
                     await mark_auto_slot(chat_id, slot)
                 except Exception as e:
                     logger.error(f"Ошибка отправки в чат {chat_id}: {e}")
@@ -563,5 +627,7 @@ async def get_top_news(user_id: str, limit: int = 5) -> list[dict]:
     tasks = [fetch_feed(url, name) for name, url in targets]
     results = await asyncio.gather(*tasks)
 
-    all_news = _dedupe_news([news for sublist in results for news in sublist if news])
+    all_news = collapse_news_clusters(
+        _dedupe_news([news for sublist in results for news in sublist if news])
+    )
     return all_news[:limit]

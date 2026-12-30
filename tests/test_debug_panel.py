@@ -440,6 +440,34 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(group["fresh_count"], 0)
         self.assertEqual(group["would_send_messages"], 0)
 
+    async def test_similar_headlines_are_counted_as_one_story(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001",
+            auto_delivery_enabled=True,
+            delivery_mode="stream",
+            max_items_per_push=2,
+            only_top_news=False,
+        )
+        candidates = [
+            _news(1, "Курс доллара вырос до 95 рублей"),
+            _news(2, "Курс доллара вырос до 95 рублей на торгах"),
+            _news(3, "Погода в Москве 30 декабря"),
+        ]
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)):
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "ready")
+        self.assertEqual(group["fresh_count"], 2)
+        self.assertEqual(group["would_send_messages"], 2)
+        self.assertEqual(
+            group["sample_titles"],
+            ["Курс доллара вырос до 95 рублей", "Погода в Москве 30 декабря"],
+        )
+
 
 class DebugFormattingTestCase(unittest.TestCase):
     def test_format_db_text_escapes_html(self) -> None:

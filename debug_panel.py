@@ -183,8 +183,10 @@ async def check_auto_deliveries() -> dict:
         current_auto_slot,
         get_auto_news,
         get_preferences,
-        is_muted_news,
+        representative_item,
+        select_fresh_story_clusters,
     )
+    from clustering import cluster_news
 
     current = _current_msk()
     group_ids = await db.get_auto_delivery_chat_ids()
@@ -245,34 +247,40 @@ async def check_auto_deliveries() -> dict:
                 candidates = candidates or []
                 sent_links = await db.get_sent_links(chat_id)
                 muted_words = await db.get_user_mutes(chat_id)
-                fresh = [
-                    item
-                    for item in candidates
-                    if item.get("link") not in sent_links
-                    and not is_muted_news(item, muted_words)
-                ][:limit]
+                all_clusters = cluster_news(candidates)
+                fresh_clusters = select_fresh_story_clusters(
+                    candidates, sent_links, muted_words
+                )[:limit]
+                fresh_reps = [
+                    representative_item(cluster) for cluster in fresh_clusters
+                ]
 
                 entry["candidates_count"] = len(candidates)
                 entry["already_sent_count"] = sum(
-                    1 for item in candidates if item.get("link") in sent_links
+                    len(cluster)
+                    for cluster in all_clusters
+                    if any(
+                        item.get("link") in sent_links for item in cluster
+                    )
                 )
-                entry["fresh_count"] = len(fresh)
+                entry["fresh_count"] = len(fresh_clusters)
                 entry["sample_titles"] = [
-                    str(item.get("title") or "Без названия")[:200] for item in fresh[:3]
+                    str(item.get("title") or "Без названия")[:200]
+                    for item in fresh_reps[:3]
                 ]
 
                 if not candidates:
                     entry["action"] = "empty"
-                elif not fresh:
+                elif not fresh_clusters:
                     entry["action"] = "no_fresh"
                 else:
                     entry["action"] = "ready"
                     if preferences["delivery_mode"] == "digest":
                         entry["would_send_messages"] = len(
-                            format_digest_messages(fresh, "🗞 Дайджест новостей")
+                            format_digest_messages(fresh_reps, "🗞 Дайджест новостей")
                         )
                     else:
-                        entry["would_send_messages"] = len(fresh)
+                        entry["would_send_messages"] = len(fresh_clusters)
             except Exception as exc:
                 entry["action"] = "error"
                 entry["error"] = (str(exc) or type(exc).__name__)[:300]

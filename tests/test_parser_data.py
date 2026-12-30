@@ -143,8 +143,8 @@ class NewsGettersReturnDataTests(unittest.IsolatedAsyncioTestCase):
     async def test_get_general_news_returns_dicts_and_respects_limit(self) -> None:
         async def fake_fetch(url, source):
             return [
-                _item(1, source, link=f"{url}/1"),
-                _item(2, source, link=f"{url}/2"),
+                _item(1, source, title=f"{source}: новость 1", link=f"{url}/1"),
+                _item(2, source, title=f"{source}: новость 2", link=f"{url}/2"),
             ]
 
         with patch.object(parser_module, "fetch_feed", side_effect=fake_fetch):

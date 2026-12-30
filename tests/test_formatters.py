@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import formatters
 
@@ -221,6 +222,77 @@ class GroupedFormatTests(unittest.TestCase):
         self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
         self.assertNotIn("<a href=", text)
         self.assertEqual(text.count("<b>"), text.count("</b>"))
+
+    def test_stream_related_links_stay_in_one_message(self) -> None:
+        related = [
+            _item(2, source="BBC", link="https://bbc.example/news/2"),
+            _item(3, source="<RIA>", link="https://ria.example/news/3?a=1&b=2"),
+        ]
+        text = formatters.format_stream_news(_item(1), related=related)
+
+        self.assertIn("Ещё по теме", text)
+        self.assertIn('href="https://bbc.example/news/2">BBC</a>', text)
+        self.assertIn("&lt;RIA&gt;", text)
+        self.assertIn("a=1&amp;b=2", text)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+    def test_stream_related_unsafe_or_long_links_are_skipped(self) -> None:
+        related = [
+            _item(2, source="Bad", link="javascript:alert(1)"),
+            _item(3, source="Long", link="https://example.com/" + "x" * 400),
+        ]
+        text = formatters.format_stream_news(_item(1), related=related)
+
+        self.assertEqual(text, formatters.format_stream_news(_item(1)))
+        self.assertNotIn("Ещё по теме", text)
+
+    def test_stream_related_dropped_when_base_almost_full(self) -> None:
+        item = _item(1, title="Т" * 300, summary="О" * 200)
+        related = [_item(2, source="BBC", link="https://bbc.example/news/2")]
+        with patch.object(formatters, "MAX_MESSAGE_LEN", 620):
+            plain = formatters.format_stream_news(item)
+            text = formatters.format_stream_news(item, related=related)
+
+        self.assertEqual(text, plain)
+        self.assertNotIn("Ещё по теме", text)
+        self.assertLessEqual(len(text), 620)
+
+    def test_digest_related_links_are_inside_bullet_and_limit_is_kept(self) -> None:
+        primary = _item(1, source="Lenta.ru")
+        primary["related"] = [_item(2, source="BBC", link="https://bbc.example/news/2")]
+        text = formatters.format_digest_messages([primary], "Дайджест")[0]
+
+        self.assertIn("▪️ ", text)
+        self.assertIn("https://bbc.example/news/2", text)
+        self.assertIn(">BBC</a>", text)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+    def test_news_batch_related_links_are_inside_bullet(self) -> None:
+        primary = _item(1, source="Lenta.ru")
+        primary["related"] = [_item(2, source="BBC", link="https://bbc.example/news/2")]
+        text = formatters.format_news_batch([primary], title="Новости")
+
+        self.assertIn("https://bbc.example/news/2", text)
+        self.assertIn(">BBC</a>", text)
+        self.assertEqual(text.count("▪️ "), 1)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+    def test_digest_with_related_drops_extra_links_for_huge_titles(self) -> None:
+        primary = _item(1, title="Т" * 2000, link="https://example.com/" + "a" * 500)
+        primary["related"] = [_item(2, source="BBC", link="https://bbc.example/news/2")]
+        text = formatters.format_digest_messages([primary], "Дайджест")[0]
+
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+        self.assertEqual(text.count("<a href="), text.count("</a>"))
+
+    def test_follow_match_with_related_links(self) -> None:
+        related = [_item(2, source="BBC", link="https://bbc.example/news/2")]
+        text = formatters.format_follow_match(_item(1), "доллар", related=related)
+
+        self.assertIn("Совпадение по слову «доллар»", text)
+        self.assertIn("Ещё по теме", text)
+        self.assertIn("https://bbc.example/news/2", text)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
 
     def test_follow_match_escapes_word_and_keeps_news_format(self) -> None:
         item = _item(1, title="Курс доллара <вырос>", summary="Описание")

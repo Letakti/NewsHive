@@ -106,8 +106,35 @@ def _safe_url(link) -> str:
     return value
 
 
-def format_stream_news(item: dict) -> str:
-    """Формат потока: жирный заголовок-ссылка, описание до 200 символов, «Источник · ЧЧ:ММ» (МСК)."""
+def _related_link_parts(related, *, limit: int = 4, max_piece_len: int = 400) -> list[str]:
+    """HTML-ссылки на другие источники того же сюжета (безопасные и короткие)."""
+    parts: list[str] = []
+    for item in related or []:
+        if not isinstance(item, dict):
+            continue
+        link = _safe_url(item.get("link"))
+        if not link:
+            continue
+        safe_link = html.escape(link, quote=True)
+        if len(safe_link) > 300:
+            continue
+        label_source = item.get("source") or item.get("title") or "Ещё"
+        label = _escape_truncated(_one_line(label_source), 40)
+        piece = f'<a href="{safe_link}">{label}</a>'
+        if len(piece) > max_piece_len:
+            continue
+        parts.append(piece)
+        if len(parts) >= limit:
+            break
+    return parts
+
+
+def format_stream_news(item: dict, related=None) -> str:
+    """Формат потока: жирный заголовок-ссылка, описание до 200 символов, «Источник · ЧЧ:ММ» (МСК).
+
+    Если передан related (другие источники того же сюжета), в конец добавляется
+    строка со ссылками на них — по-прежнему одно сообщение.
+    """
     title = _escape_truncated(_one_line(item.get("title")) or "Без названия", _STREAM_TITLE_LIMIT)
     link = _safe_url(item.get("link"))
     safe_link = html.escape(link, quote=True) if link else ""
@@ -130,18 +157,45 @@ def format_stream_news(item: dict) -> str:
     if meta_parts:
         blocks.append(" · ".join(meta_parts))
 
-    return "\n\n".join(blocks)[:MAX_MESSAGE_LEN]
+    base = "\n\n".join(blocks)
+    if len(base) > MAX_MESSAGE_LEN:
+        return base[:MAX_MESSAGE_LEN]
+
+    parts = _related_link_parts(related)
+    if parts:
+        candidate = base + "\n\n🔗 Ещё по теме: " + " · ".join(parts)
+        if len(candidate) <= MAX_MESSAGE_LEN:
+            return candidate
+    return base
 
 
-def format_follow_match(item: dict, word: str) -> str:
+def format_follow_match(item: dict, word: str, related=None) -> str:
     """Сообщение о совпадении по подписке на слово: шапка + обычная карточка новости."""
     safe_word = _escape_truncated(_one_line(word), 100)
     header = f"🔔 <b>Совпадение по слову «{safe_word}»</b>"
     body = format_stream_news(item)
+    if related:
+        with_related = format_stream_news(item, related=related)
+        if len(header) + 2 + len(with_related) <= MAX_MESSAGE_LEN:
+            body = with_related
     return f"{header}\n\n{body}"[:MAX_MESSAGE_LEN]
 
 
-def _fit_bullet_line(title, link, max_len: int) -> str:
+def _related_suffix(related, budget: int) -> str:
+    if not related or budget <= 0:
+        return ""
+    parts: list[str] = []
+    for piece in _related_link_parts(related, limit=3, max_piece_len=max(60, budget)):
+        candidate_parts = parts + [piece]
+        candidate = " (" + ", ".join(candidate_parts) + ")"
+        if len(candidate) <= budget:
+            parts = candidate_parts
+    if not parts:
+        return ""
+    return " (" + ", ".join(parts) + ")"
+
+
+def _fit_bullet_line(title, link, max_len: int, related=None) -> str:
     title_text = _one_line(title) or "Без названия"
     link_text = _safe_url(link)
     max_len = max(40, max_len)
@@ -151,8 +205,13 @@ def _fit_bullet_line(title, link, max_len: int) -> str:
         open_tag = f'<a href="{safe_link}">'
         close_tag = "</a>"
         available = max_len - len(BULLET_PREFIX) - len(open_tag) - len(close_tag)
+        suffix = _related_suffix(related, available - 10)
+        available -= len(suffix)
         if available >= 10:
-            return f"{BULLET_PREFIX}{open_tag}{_escape_truncated(title_text, available)}{close_tag}"
+            return (
+                f"{BULLET_PREFIX}{open_tag}"
+                f"{_escape_truncated(title_text, available)}{close_tag}{suffix}"
+            )
 
     available = max_len - len(BULLET_PREFIX)
     return BULLET_PREFIX + _escape_truncated(title_text, available)
@@ -191,7 +250,11 @@ def format_news_batch(items: Iterable[dict], title: str = "🗞 Новости")
         for source, group_items in groups:
             lines = [f"<b>{_escape_truncated(source, _BATCH_SOURCE_LIMIT)}</b>"]
             for item in group_items:
-                lines.append(_fit_bullet_line(item.get("title"), item.get("link"), line_limit))
+                lines.append(
+                    _fit_bullet_line(
+                        item.get("title"), item.get("link"), line_limit, item.get("related")
+                    )
+                )
             sections.append("\n".join(lines))
         text = header + ("\n\n" + "\n\n".join(sections) if sections else "")
         if len(text) <= MAX_MESSAGE_LEN:
@@ -232,7 +295,9 @@ def format_digest_messages(
     for source, group_items in _group_by_source(valid_items):
         source_line = f"<b>{_escape_truncated(source, _DIGEST_SOURCE_LIMIT)}</b>"
         for item in group_items:
-            line = _fit_bullet_line(item.get("title"), item.get("link"), max_line_len)
+            line = _fit_bullet_line(
+                item.get("title"), item.get("link"), max_line_len, item.get("related")
+            )
             if source in current_sources:
                 candidate = current_text + "\n" + line
             else:
