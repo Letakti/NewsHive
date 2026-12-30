@@ -175,11 +175,11 @@ def _format_hour(value, default: int) -> str:
 
 
 async def check_auto_deliveries() -> dict:
-    """Сухой прогон авторассылки: группы, настройки, тихие часы и что уйдёт при следующем цикле."""
+    """Сухой прогон авторассылки: чаты с включенной рассылкой, настройки, тихие часы и что уйдёт при следующем цикле."""
     from parser import _is_quiet_time, get_general_news, get_preferences, get_top_news
 
     current = _current_msk()
-    group_ids = await db.get_bot_group_ids()
+    group_ids = await db.get_auto_delivery_chat_ids()
     candidate_cache: dict[tuple[bool, int], list[dict]] = {}
     groups_report: list[dict] = []
 
@@ -193,6 +193,7 @@ async def check_auto_deliveries() -> dict:
 
         entry = {
             "chat_id": chat_id,
+            "auto_delivery_enabled": preferences["auto_delivery_enabled"],
             "delivery_mode": preferences["delivery_mode"],
             "max_items_per_push": limit,
             "only_top_news": preferences["only_top_news"],
@@ -378,11 +379,13 @@ def format_auto_text(report: dict) -> str:
     lines = [
         "📬 <b>Проверка авторассылок</b>",
         f"Сейчас: {_esc(report.get('now_msk') or '—')} МСК",
-        f"Групп в рассылке: {len(groups)}",
+        f"Чатов в рассылке: {len(groups)}",
         "Сухой прогон: сообщения не отправляются.",
     ]
     if not groups:
-        lines.append("\nГрупп нет. Добавьте бота в группу — он появится в списке.")
+        lines.append(
+            "\nЧатов с включенной авторассылкой нет. Включите её в «Настройках ленты»."
+        )
         return "\n".join(lines)
 
     for group in groups:
@@ -672,7 +675,7 @@ DEBUG_PAGE_HTML = """<!DOCTYPE html>
     <h2>Проверка авторассылок</h2>
     <div class="row">
       <button id="autoBtn" onclick="checkAuto()">📬 Проверить авторассылки</button>
-      <span class="muted">Группы, настройки, тихие часы и что уйдёт при следующем цикле — без реальной отправки</span>
+      <span class="muted">Чаты с включенной авторассылкой, настройки, тихие часы и что уйдёт при следующем цикле — без реальной отправки</span>
     </div>
     <div id="autoResult"><p class="muted">Нажмите кнопку для проверки.</p></div>
   </div>
@@ -895,7 +898,7 @@ async function checkAuto() {
     let out = '<p class="muted">Проверено: ' + esc(data.now_msk) +
       ' МСК. Это сухой прогон — сообщения не отправляются.</p>';
     if (!data.groups.length) {
-      out += '<p class="muted">Групп в рассылке нет. Добавьте бота в группу — он появится в списке.</p>';
+      out += '<p class="muted">Чатов с включенной авторассылкой нет. Включите её в настройках ленты.</p>';
     } else {
       const rows = data.groups.map(g => {
         const cls = g.action === 'ready' ? 'ok' : ((g.action === 'error' || g.action === 'empty') ? 'bad' : 'muted');

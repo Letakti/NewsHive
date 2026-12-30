@@ -384,7 +384,11 @@ async def handle_feed_preferences(callback: CallbackQuery):
     chat_id = str(callback.message.chat.id)
     current = await get_preferences(chat_id)
 
-    if action == "toggle_delivery":
+    if action == "toggle_auto":
+        await update_preferences(
+            chat_id, auto_delivery_enabled=not current["auto_delivery_enabled"]
+        )
+    elif action == "toggle_delivery":
         new_mode = "digest" if current["delivery_mode"] == "stream" else "stream"
         await update_preferences(chat_id, delivery_mode=new_mode)
     elif action == "cycle_max":

@@ -16,7 +16,7 @@ from formatters import MSK_TZ, format_digest_messages, format_stream_news, now_m
 from logger import logger
 from storage.db import (
     add_user_source as db_add_user_source,
-    get_bot_group_ids,
+    get_auto_delivery_chat_ids,
     get_preferences as db_get_preferences,
     get_sent_links,
     get_user_sources_for_user,
@@ -30,6 +30,7 @@ DEFAULT_PREFERENCES = {
     "max_items_per_push": 3,
     "only_top_news": True,
     "quiet_hours": {"start": 23, "end": 7},
+    "auto_delivery_enabled": False,
 }
 
 _MAX_FEED_ITEMS = 5
@@ -128,6 +129,9 @@ def _normalize_preferences(raw: dict | None) -> dict:
         "max_items_per_push": max_items,
         "only_top_news": bool(data.get("only_top_news", DEFAULT_PREFERENCES["only_top_news"])),
         "quiet_hours": {"start": start, "end": end},
+        "auto_delivery_enabled": bool(
+            data.get("auto_delivery_enabled", DEFAULT_PREFERENCES["auto_delivery_enabled"])
+        ),
     }
 
 
@@ -141,7 +145,7 @@ async def update_preferences(chat_id: str, **updates):
         payload["quiet_hours_start"] = int(updates["quiet_hours_start"]) % 24
     if "quiet_hours_end" in updates:
         payload["quiet_hours_end"] = int(updates["quiet_hours_end"]) % 24
-    for key in {"delivery_mode", "max_items_per_push", "only_top_news"}:
+    for key in {"delivery_mode", "max_items_per_push", "only_top_news", "auto_delivery_enabled"}:
         if key in updates:
             payload[key] = updates[key]
 
@@ -246,12 +250,14 @@ async def send_auto_news(bot: Bot):
 
     while True:
         try:
-            group_ids = await get_bot_group_ids()
+            chat_ids = await get_auto_delivery_chat_ids()
 
-            # Отправляем новости в каждую группу с учетом настроек
-            for chat_id in group_ids:
+            # Отправляем новости в каждый чат с явно включенной авторассылкой
+            for chat_id in chat_ids:
                 try:
                     preferences = await get_preferences(chat_id)
+                    if not preferences["auto_delivery_enabled"]:
+                        continue
                     if _is_quiet_time(preferences["quiet_hours"]):
                         logger.info(f"Авторассылка для {chat_id} пропущена: тихие часы")
                         continue
@@ -289,7 +295,7 @@ async def send_auto_news(bot: Bot):
                             )
                             await mark_links_sent(chat_id, [item["link"]])
                 except Exception as e:
-                    logger.error(f"Ошибка отправки в группу {chat_id}: {e}")
+                    logger.error(f"Ошибка отправки в чат {chat_id}: {e}")
 
         except Exception as e:
             logger.error(f"Ошибка в автоотправке: {e}")

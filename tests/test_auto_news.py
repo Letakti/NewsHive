@@ -6,12 +6,13 @@ from unittest.mock import AsyncMock, patch
 import parser as parser_module
 
 
-def _prefs(delivery_mode="stream", only_top_news=False, max_items=2):
+def _prefs(delivery_mode="stream", only_top_news=False, max_items=2, auto=True):
     return {
         "delivery_mode": delivery_mode,
         "max_items_per_push": max_items,
         "only_top_news": only_top_news,
         "quiet_hours": {"start": 23, "end": 7},
+        "auto_delivery_enabled": auto,
     }
 
 
@@ -36,9 +37,13 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         top=None,
         sent_links=None,
         mark_mock=None,
+        chat_ids=None,
     ):
         mark_mock = mark_mock or AsyncMock()
-        with patch.object(parser_module, "get_bot_group_ids", AsyncMock(return_value=["-1001"])), \
+        with patch.object(
+            parser_module, "get_auto_delivery_chat_ids",
+            AsyncMock(return_value=chat_ids if chat_ids is not None else ["-1001"]),
+        ), \
              patch.object(parser_module, "get_preferences", AsyncMock(return_value=prefs)), \
              patch.object(parser_module, "_is_quiet_time", return_value=quiet), \
              patch.object(parser_module, "get_general_news", AsyncMock(return_value=general or [])), \
@@ -135,6 +140,26 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_empty_news_list_is_not_sent(self) -> None:
         bot = AsyncMock()
         await self._run_one_iteration(bot, _prefs(), general=[])
+
+        self.assertEqual(bot.send_message.await_count, 0)
+
+    async def test_private_chat_receives_auto_delivery(self) -> None:
+        bot = AsyncMock()
+        items = [_item(1)]
+        await self._run_one_iteration(
+            bot, _prefs(), general=items, chat_ids=["123456"]
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertEqual(bot.send_message.await_args.kwargs["chat_id"], "123456")
+
+    async def test_disabled_auto_delivery_is_not_sent(self) -> None:
+        bot = AsyncMock()
+        items = [_item(1)]
+        with patch.object(parser_module, "get_auto_delivery_chat_ids", AsyncMock(return_value=[])):
+            await self._run_one_iteration(
+                bot, _prefs(auto=False), general=items, chat_ids=["-1001"]
+            )
 
         self.assertEqual(bot.send_message.await_count, 0)
 

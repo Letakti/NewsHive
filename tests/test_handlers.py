@@ -166,6 +166,45 @@ class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
         callback.answer.assert_awaited_once_with()
         handlers.news_sessions.clear()
 
+    async def test_feed_settings_toggle_auto_delivery(self) -> None:
+        current = {
+            "delivery_mode": "stream",
+            "max_items_per_push": 3,
+            "only_top_news": True,
+            "quiet_hours": {"start": 23, "end": 7},
+            "auto_delivery_enabled": False,
+        }
+        updated = {**current, "auto_delivery_enabled": True}
+        callback = FakeCallback(user_id=7, data="prefs:toggle_auto", message=SimpleNamespace(
+            chat=SimpleNamespace(id=7),
+            edit_reply_markup=AsyncMock(),
+        ))
+
+        with patch.object(handlers, "get_preferences", AsyncMock(side_effect=[current, updated])), \
+             patch.object(handlers, "update_preferences", AsyncMock(return_value=updated)) as update_mock, \
+             patch.object(handlers, "feed_settings_menu", return_value="menu"):
+            await handlers.handle_feed_preferences(callback)
+
+        update_mock.assert_awaited_once_with("7", auto_delivery_enabled=True)
+        callback.message.edit_reply_markup.assert_awaited_once_with(reply_markup="menu")
+        callback.answer.assert_awaited_once_with("Сохранено")
+
+    async def test_feed_settings_menu_shows_auto_toggle(self) -> None:
+        prefs = {
+            "delivery_mode": "stream",
+            "max_items_per_push": 3,
+            "only_top_news": True,
+            "quiet_hours": {"start": 23, "end": 7},
+            "auto_delivery_enabled": False,
+        }
+        from keyboards import feed_settings_menu
+
+        menu = feed_settings_menu(prefs)
+        callbacks = [b.callback_data for row in menu.inline_keyboard for b in row]
+        labels = [b.text for row in menu.inline_keyboard for b in row]
+        self.assertIn("prefs:toggle_auto", callbacks)
+        self.assertIn("Авторассылка в этот чат: Выкл", labels)
+
     async def test_hide_auto_news_deletes_message(self) -> None:
         message = FakeMessage(user_id=7)
         message.delete = AsyncMock()

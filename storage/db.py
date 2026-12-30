@@ -15,6 +15,18 @@ from config import (
 from logger import logger
 
 
+# Миграции применяются по порядку и записываются в schema_migrations.
+# Базовые таблицы создаются через CREATE TABLE IF NOT EXISTS, затем накатываются ALTER/новые таблицы.
+SCHEMA_MIGRATIONS = (
+    (
+        1,
+        "auto_delivery_in_private_chats",
+        (
+            "ALTER TABLE user_preferences ADD COLUMN auto_delivery_enabled INTEGER NOT NULL DEFAULT 0",
+        ),
+    ),
+)
+
 SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS user_sources (
@@ -104,6 +116,26 @@ async def init_db() -> None:
             await conn.execute("PRAGMA journal_mode = WAL")
             for statement in SCHEMA_STATEMENTS:
                 await conn.execute(statement)
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+            rows = await (await conn.execute("SELECT version FROM schema_migrations")).fetchall()
+            applied = {int(row[0]) for row in rows}
+            for version, name, statements in SCHEMA_MIGRATIONS:
+                if version in applied:
+                    continue
+                for statement in statements:
+                    await conn.execute(statement)
+                await conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (version, name, _utc_now()),
+                )
             await conn.commit()
         finally:
             await conn.close()
@@ -193,27 +225,37 @@ async def remove_user_source(user_id: str, source_name: str) -> bool:
     return rowcount > 0
 
 
+_PREFERENCES_COLUMNS = (
+    "delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, auto_delivery_enabled"
+)
+
+
+def _preferences_from_row(row) -> dict:
+    (
+        delivery_mode,
+        max_items_per_push,
+        only_top_news,
+        quiet_start,
+        quiet_end,
+        auto_delivery_enabled,
+    ) = row
+    return {
+        "delivery_mode": delivery_mode,
+        "max_items_per_push": max_items_per_push,
+        "only_top_news": bool(only_top_news),
+        "quiet_hours": {"start": quiet_start, "end": quiet_end},
+        "auto_delivery_enabled": bool(auto_delivery_enabled),
+    }
+
+
 async def get_preferences(user_id: str) -> dict | None:
-    query = """
-            SELECT delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
-            FROM user_preferences
-            WHERE user_id = ?
-            """
+    query = f"SELECT {_PREFERENCES_COLUMNS} FROM user_preferences WHERE user_id = ?"
     params = (str(user_id),)
     try:
         async with _DB_SEMAPHORE:
             conn = await _connect()
             try:
-                row = await (
-                    await conn.execute(
-                        """
-                        SELECT delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
-                        FROM user_preferences
-                        WHERE user_id = ?
-                        """,
-                        params,
-                    )
-                ).fetchone()
+                row = await (await conn.execute(query, params)).fetchone()
             finally:
                 await conn.close()
     except sqlite3.Error as exc:
@@ -222,21 +264,11 @@ async def get_preferences(user_id: str) -> dict | None:
 
     if not row:
         return None
-
-    delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end = row
-    return {
-        "delivery_mode": delivery_mode,
-        "max_items_per_push": max_items_per_push,
-        "only_top_news": bool(only_top_news),
-        "quiet_hours": {"start": quiet_start, "end": quiet_end},
-    }
+    return _preferences_from_row(row)
 
 
 async def load_user_preferences() -> dict[str, dict]:
-    query = """
-            SELECT user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
-            FROM user_preferences
-            """
+    query = f"SELECT user_id, {_PREFERENCES_COLUMNS} FROM user_preferences"
     try:
         async with _DB_SEMAPHORE:
             conn = await _connect()
@@ -248,38 +280,34 @@ async def load_user_preferences() -> dict[str, dict]:
         _log_db_error(query, (), exc)
         return {}
 
-    return {
-        user_id: {
-            "delivery_mode": delivery_mode,
-            "max_items_per_push": max_items_per_push,
-            "only_top_news": bool(only_top_news),
-            "quiet_hours": {"start": quiet_start, "end": quiet_end},
-        }
-        for user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end in rows
-    }
+    return {row[0]: _preferences_from_row(row[1:]) for row in rows}
 
 
 async def update_preferences(user_id: str, **updates) -> dict | None:
     delivery_mode = updates.get("delivery_mode")
     max_items = updates.get("max_items_per_push")
     only_top = updates.get("only_top_news")
-    only_top_value = int(only_top) if only_top is not None else None
+    only_top_value = int(bool(only_top)) if only_top is not None else None
     quiet_start = updates.get("quiet_hours_start")
     quiet_end = updates.get("quiet_hours_end")
+    auto_enabled = updates.get("auto_delivery_enabled")
+    auto_value = int(bool(auto_enabled)) if auto_enabled is not None else None
 
     # При INSERT используем значения по умолчанию для незаданных полей,
     # а при ON CONFLICT обновляем только те поля, для которых передано значение.
     await _execute_write(
         """
         INSERT INTO user_preferences (
-            user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end,
+            auto_delivery_enabled, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
             delivery_mode = COALESCE(?, user_preferences.delivery_mode),
             max_items_per_push = COALESCE(?, user_preferences.max_items_per_push),
             only_top_news = COALESCE(?, user_preferences.only_top_news),
             quiet_start = COALESCE(?, user_preferences.quiet_start),
             quiet_end = COALESCE(?, user_preferences.quiet_end),
+            auto_delivery_enabled = COALESCE(?, user_preferences.auto_delivery_enabled),
             updated_at = excluded.updated_at
         """,
         (
@@ -289,15 +317,32 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
             only_top_value if only_top_value is not None else 1,
             quiet_start if quiet_start is not None else 23,
             quiet_end if quiet_end is not None else 7,
+            auto_value if auto_value is not None else 0,
             _utc_now(),
             delivery_mode,
             max_items,
             only_top_value,
             quiet_start,
             quiet_end,
+            auto_value,
         ),
     )
     return await get_preferences(user_id)
+
+
+async def get_auto_delivery_chat_ids() -> list[str]:
+    query = "SELECT user_id FROM user_preferences WHERE auto_delivery_enabled = 1 ORDER BY user_id"
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return []
+    return [str(row[0]) for row in rows if row[0] is not None]
 
 
 async def add_bot_group(chat_id: str) -> None:

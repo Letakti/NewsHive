@@ -38,6 +38,7 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "max_items_per_push": 4,
                 "only_top_news": True,
                 "quiet_hours": {"start": 23, "end": 7},
+                "auto_delivery_enabled": False,
             },
         )
 
@@ -60,6 +61,7 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "max_items_per_push": 7,
                 "only_top_news": False,
                 "quiet_hours": {"start": 22, "end": 8},
+                "auto_delivery_enabled": False,
             },
         )
 
@@ -71,8 +73,83 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "max_items_per_push": 7,
                 "only_top_news": False,
                 "quiet_hours": {"start": 0, "end": 8},
+                "auto_delivery_enabled": False,
             },
         )
+
+    async def test_auto_delivery_requires_explicit_enable(self) -> None:
+        await db.update_preferences("42", max_items_per_push=2)
+        await db.update_preferences("-1001", auto_delivery_enabled=True)
+        await db.update_preferences("43", auto_delivery_enabled=True)
+
+        self.assertEqual(await db.get_auto_delivery_chat_ids(), ["-1001", "43"])
+        prefs = await db.get_preferences("42")
+        self.assertFalse(prefs["auto_delivery_enabled"])
+
+        prefs = await db.update_preferences("42", auto_delivery_enabled=True)
+        self.assertTrue(prefs["auto_delivery_enabled"])
+        self.assertIn("42", await db.get_auto_delivery_chat_ids())
+
+        prefs = await db.update_preferences("42", auto_delivery_enabled=False)
+        self.assertFalse(prefs["auto_delivery_enabled"])
+        self.assertNotIn("42", await db.get_auto_delivery_chat_ids())
+
+    async def test_old_database_migrates_without_losing_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            old_path = str(Path(tmpdir) / "old.db")
+            conn = sqlite3.connect(old_path)
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE user_preferences (
+                        user_id TEXT PRIMARY KEY,
+                        delivery_mode TEXT,
+                        max_items_per_push INTEGER,
+                        only_top_news BOOLEAN,
+                        quiet_start INTEGER,
+                        quiet_end INTEGER,
+                        updated_at TIMESTAMP
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO user_preferences VALUES
+                    ('100', 'digest', 4, 0, 22, 8, '2026-01-01T00:00:00+00:00')
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with patch.object(db, "DB_PATH", old_path):
+                await db.init_db()
+                await db.init_db()
+                prefs = await db.get_preferences("100")
+                enabled = await db.get_auto_delivery_chat_ids()
+
+            self.assertEqual(prefs["delivery_mode"], "digest")
+            self.assertEqual(prefs["max_items_per_push"], 4)
+            self.assertEqual(prefs["quiet_hours"], {"start": 22, "end": 8})
+            self.assertFalse(prefs["auto_delivery_enabled"])
+            self.assertEqual(enabled, [])
+
+            conn = sqlite3.connect(old_path)
+            try:
+                versions = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT version FROM schema_migrations ORDER BY version"
+                    ).fetchall()
+                ]
+                columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(user_preferences)").fetchall()
+                }
+            finally:
+                conn.close()
+            self.assertEqual(versions, [1])
+            self.assertIn("auto_delivery_enabled", columns)
 
     async def test_update_preferences_isolated_between_users(self) -> None:
         await db.update_preferences("1", delivery_mode="digest")

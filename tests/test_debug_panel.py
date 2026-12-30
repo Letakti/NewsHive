@@ -238,6 +238,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         await db.add_bot_group("-1001")
         await db.update_preferences(
             "-1001",
+            auto_delivery_enabled=True,
             delivery_mode="digest",
             max_items_per_push=2,
             only_top_news=True,
@@ -271,6 +272,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         await db.add_bot_group("-1002")
         await db.update_preferences(
             "-1002",
+            auto_delivery_enabled=True,
             delivery_mode="stream",
             max_items_per_push=2,
             only_top_news=False,
@@ -294,7 +296,11 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_quiet_hours_skip_rss_check(self) -> None:
         await db.add_bot_group("-1001")
         await db.update_preferences(
-            "-1001", only_top_news=True, quiet_hours_start=23, quiet_hours_end=7
+            "-1001",
+            auto_delivery_enabled=True,
+            only_top_news=True,
+            quiet_hours_start=23,
+            quiet_hours_end=7,
         )
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(23, 30)), \
@@ -313,7 +319,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_fresh_links_means_no_fresh(self) -> None:
         await db.add_bot_group("-1001")
-        await db.update_preferences("-1001", only_top_news=True)
+        await db.update_preferences("-1001", auto_delivery_enabled=True, only_top_news=True)
         candidates = [_news(1), _news(2)]
         await db.mark_links_sent("-1001", [item["link"] for item in candidates])
 
@@ -330,7 +336,7 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_fetch_error_is_reported(self) -> None:
         await db.add_bot_group("-1001")
-        await db.update_preferences("-1001", only_top_news=True)
+        await db.update_preferences("-1001", auto_delivery_enabled=True, only_top_news=True)
 
         with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
              patch.object(parser_module, "get_top_news", AsyncMock(side_effect=RuntimeError("boom"))):
@@ -346,7 +352,18 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["groups_count"], 0)
         self.assertEqual(report["groups"], [])
         text = debug_panel.format_auto_text(report)
-        self.assertIn("Групп нет", text)
+        self.assertIn("авторассылкой нет", text)
+
+    async def test_disabled_chat_is_not_checked(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences("-1001", auto_delivery_enabled=False)
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        self.assertEqual(report["groups_count"], 0)
+        top_mock.assert_not_awaited()
 
 
 class DebugFormattingTestCase(unittest.TestCase):
