@@ -100,18 +100,80 @@ class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(message.answers), 1)
         self.assertIn("Не понимаю команду", message.answers[0][0])
 
-    async def test_valid_source_url_sends_single_confirmation(self) -> None:
+    async def test_valid_source_url_discovers_feed_and_confirms(self) -> None:
+        message = FakeMessage(user_id=7, text="https://example.com")
+        state = AsyncMock()
+        state.get_data.return_value = {"source_name": "My Feed"}
+        found = {
+            "url": "https://example.com/rss.xml",
+            "title": "Example News",
+            "entries": 3,
+        }
+        with patch.object(
+            handlers, "discover_and_validate_feed", AsyncMock(return_value=found)
+        ) as discover_mock, patch.object(
+            handlers,
+            "add_user_source",
+            AsyncMock(return_value="✅ Источник My Feed добавлен в вашу коллекцию!"),
+        ) as add_mock, patch.object(handlers, "sources_menu", AsyncMock(return_value="menu")):
+            await handlers.handle_source_url_input(message, state)
+
+        discover_mock.assert_awaited_once_with("https://example.com")
+        add_mock.assert_awaited_once_with("7", "My Feed", "https://example.com/rss.xml")
+        state.clear.assert_awaited_once()
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("✅ Источник My Feed добавлен", text)
+        self.assertIn("https://example.com/rss.xml", text)
+        self.assertIn("Example News", text)
+        self.assertEqual(kwargs["reply_markup"], "menu")
+
+    async def test_valid_source_url_duplicate_does_not_claim_success(self) -> None:
         message = FakeMessage(text="https://example.com/rss")
         state = AsyncMock()
         state.get_data.return_value = {"source_name": "My Feed"}
-
-        with patch.object(handlers, "add_user_source", AsyncMock(return_value="✅ Источник добавлен")), \
-             patch.object(handlers, "sources_menu", AsyncMock(return_value="menu")):
+        found = {"url": "https://example.com/rss", "title": "", "entries": 1}
+        duplicate = "⚠️ У вас уже есть такой источник!"
+        with patch.object(
+            handlers, "discover_and_validate_feed", AsyncMock(return_value=found)
+        ), patch.object(
+            handlers, "add_user_source", AsyncMock(return_value=duplicate)
+        ), patch.object(handlers, "sources_menu", AsyncMock(return_value="menu")):
             await handlers.handle_source_url_input(message, state)
 
         state.clear.assert_awaited_once()
+        self.assertEqual(message.answers[0][0], duplicate)
+
+    async def test_source_url_discovery_error_keeps_state(self) -> None:
+        message = FakeMessage(text="https://example.com/page")
+        state = AsyncMock()
+        state.get_data.return_value = {"source_name": "My Feed"}
+        error = handlers.FeedDiscoveryError("Не удалось найти RSS-ленту на сайте.")
+        with patch.object(
+            handlers, "discover_and_validate_feed", AsyncMock(side_effect=error)
+        ), patch.object(handlers, "add_user_source", AsyncMock()) as add_mock:
+            await handlers.handle_source_url_input(message, state)
+
+        add_mock.assert_not_awaited()
+        state.clear.assert_not_awaited()
         self.assertEqual(len(message.answers), 1)
-        self.assertEqual(message.answers[0][0], "✅ Источник добавлен")
+        self.assertIn("Не удалось добавить источник", message.answers[0][0])
+        self.assertIn("Не удалось найти RSS-ленту", message.answers[0][0])
+        self.assertEqual(message.answers[0][1], {})
+
+    async def test_source_url_unsafe_address_is_rejected(self) -> None:
+        message = FakeMessage(text="http://127.0.0.1/rss")
+        state = AsyncMock()
+        state.get_data.return_value = {"source_name": "Local"}
+        error = handlers.UnsafeUrlError("Локальные и внутренние адреса запрещены")
+        with patch.object(
+            handlers, "discover_and_validate_feed", AsyncMock(side_effect=error)
+        ), patch.object(handlers, "add_user_source", AsyncMock()) as add_mock:
+            await handlers.handle_source_url_input(message, state)
+
+        add_mock.assert_not_awaited()
+        state.clear.assert_not_awaited()
+        self.assertIn("Локальные и внутренние адреса запрещены", message.answers[0][0])
 
     async def test_invalid_source_url_gets_hint(self) -> None:
         message = FakeMessage(text="not a url")

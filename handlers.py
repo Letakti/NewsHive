@@ -59,6 +59,8 @@ from storage.db import (
     remember_user,
     remove_bot_group,
 )
+from feed_discovery import FeedDiscoveryError, discover_and_validate_feed
+from safe_http import UnsafeUrlError
 from formatters import (
     format_digest_messages,
     format_inline_news,
@@ -553,7 +555,9 @@ async def handle_source_name_input(message: Message, state: FSMContext):
     logger.info(f"Пользователь {user_id} ввел название источника: {message.text}")
     await state.update_data(source_name=message.text)
     await state.set_state(SourceForm.waiting_for_source_url)
-    await message.answer("Теперь отправьте ссылку на RSS-ленту:")
+    await message.answer(
+        "Теперь отправьте ссылку на сайт (бот сам найдёт RSS) или на RSS-ленту:"
+    )
 
 
 @router.message(StateFilter(SourceForm.waiting_for_source_url), is_http_url)
@@ -562,17 +566,36 @@ async def handle_source_url_input(message: Message, state: FSMContext):
     logger.info(f"Пользователь {user_id} ввел ссылку: {message.text}")
     data = await state.get_data()
     source_name = data.get("source_name")
-    url = message.text
-    result = await add_user_source(user_id, source_name, url)
+    url = (message.text or "").strip()
+    try:
+        found = await discover_and_validate_feed(url)
+    except (UnsafeUrlError, FeedDiscoveryError) as exc:
+        await message.answer(
+            f"❌ Не удалось добавить источник: {exc}\n"
+            "Отправьте другую ссылку на сайт или RSS-ленту (или нажмите «🔙 Назад»)."
+        )
+        return
+
+    feed_url = found["url"]
+    result = await add_user_source(user_id, source_name, feed_url)
     await state.clear()
-    await message.answer(result, reply_markup=await sources_menu(user_id))
+    if result.startswith("✅"):
+        feed_title = " ".join(str(found.get("title") or "").split())
+        details = f"🔎 Найдена RSS-лента: {feed_url[:300]}"
+        if feed_title:
+            details += f"\n📰 {feed_title[:100]}"
+        await message.answer(
+            f"{result}\n{details}", reply_markup=await sources_menu(user_id)
+        )
+    else:
+        await message.answer(result, reply_markup=await sources_menu(user_id))
 
 
 @router.message(StateFilter(SourceForm.waiting_for_source_url))
 async def handle_invalid_source_url(message: Message):
     await message.answer(
-        "❌ Некорректная ссылка. Отправьте URL, начинающийся с http:// или https:// "
-        "(или нажмите «🔙 Назад»)."
+        "❌ Некорректная ссылка. Отправьте адрес сайта или RSS-ленты, "
+        "начинающийся с http:// или https:// (или нажмите «🔙 Назад»)."
     )
 
 
