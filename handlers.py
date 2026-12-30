@@ -102,6 +102,7 @@ async def help(message: Message):
     /help - Помощь
     /sources - Управление источниками
     /news - Случайные новости
+    /top - Основные новости
     """
     await message.answer(text)
 
@@ -166,6 +167,12 @@ async def handle_top_news_button(message: Message):
         disable_web_page_preview=True
     )
 
+
+@router.message(Command("top"))
+async def top_news_command(message: Message):
+    await handle_top_news_button(message)
+
+
 @router.message(lambda message: message.text == "➕ Добавить источник")
 async def handle_add_source_button(message: Message, state: FSMContext):
     user_id = str(message.from_user.id)
@@ -227,7 +234,15 @@ async def handle_source_url_input(message: Message, state: FSMContext):
     result = await add_user_source(user_id, source_name, url)
     await state.clear()
     await message.answer(result, reply_markup=await sources_menu(user_id))
-    await message.answer(result, reply_markup=main_menu())
+
+
+@router.message(StateFilter(SourceForm.waiting_for_source_url))
+async def handle_invalid_source_url(message: Message):
+    await message.answer(
+        "❌ Некорректная ссылка. Отправьте URL, начинающийся с http:// или https:// "
+        "(или нажмите «🔙 Назад»)."
+    )
+
 
 @router.message(lambda message: message.text == "📋 Мои источники")
 async def handle_show_user_sources_button(message: Message):
@@ -341,41 +356,7 @@ async def handle_feed_preferences(callback: CallbackQuery):
 async def handle_custom_source(message: Message):
     user_id = str(message.from_user.id)
     logger.info(f"Пользователь {user_id} отправил сообщение: {message.text}")
-    # Если сообщение совпадает с кнопками → пропускаем обработку
-    if message.text in ["📰 Новости по источнику", "📂 Новости по категории", "🎲 Рандомные новости", "➕ Добавить источник", "🔙 Назад"]:
-        return
-    
-    # Если сообщение не обработано другими обработчиками
     await message.answer("Не понимаю команду 😢")
-    if user_states.get(user_id) == "waiting_source_to_remove":
-        source_name = message.text
-        result = await remove_user_source(user_id, source_name)
-        del user_states[user_id]
-        await message.answer(result, reply_markup=manage_sources_menu())
-        return
-    
-    if user_states.get(user_id) == "waiting_for_source_name":
-        logger.info(f"Пользователь {user_id} ввел название источника: {message.text}")
-        # Пользователь ввел название → переводим в состояние ожидания ссылки
-        user_states[user_id] = {"status": "waiting_for_url", "source_name": message.text}
-        await message.answer("Теперь отправьте ссылку на RSS-ленту:")
-    
-    elif user_states.get(user_id) and user_states[user_id].get("status") == "waiting_for_url":
-        logger.info(f"Пользователь {user_id} ввел ссылку: {message.text}")
-        # Пользователь ввел ссылку → сохраняем источник
-        source_name = user_states[user_id]["source_name"]
-        url = message.text
-        result = await add_user_source(user_id, source_name, url)
-
-        if "✅" in result:
-            del user_states[user_id]  # Удаляем состояние только при успешном добавлении
-            await message.answer(result, reply_markup=await sources_menu(user_id))
-        else:
-            await message.answer(result, reply_markup=main_menu())
-    
-    else:
-        # Если сообщение не обработано другими обработчиками
-        await message.answer("Не понимаю команду 😢")
 
 
 @router.chat_member(ChatMemberUpdatedFilter(IS_NOT_MEMBER >> IS_MEMBER))

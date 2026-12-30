@@ -15,12 +15,19 @@ import argparse
 import json
 import logging
 import sqlite3
+import sys
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DB_PATH = Path("newshive.db")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from storage.db import SCHEMA_STATEMENTS, _resolve_db_path
+
+DEFAULT_DB_PATH = Path(_resolve_db_path())
 DEFAULT_USER_SOURCES_PATH = Path("user_sources.json")
 DEFAULT_USER_PREFERENCES_PATH = Path("user_preferences.json")
 DEFAULT_GROUPS_PATH = Path("groups.txt")
@@ -34,7 +41,7 @@ class MigrationStats:
 
 
 def utc_now() -> str:
-    return datetime.utcnow().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def configure_logging(verbose: bool) -> None:
@@ -43,38 +50,8 @@ def configure_logging(verbose: bool) -> None:
 
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_sources (
-            user_id TEXT,
-            source_name TEXT,
-            source_url TEXT,
-            created_at TIMESTAMP,
-            UNIQUE(user_id, source_name)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS user_preferences (
-            user_id TEXT PRIMARY KEY,
-            delivery_mode TEXT,
-            max_items_per_push INTEGER,
-            only_top_news BOOLEAN,
-            quiet_start INTEGER,
-            quiet_end INTEGER,
-            updated_at TIMESTAMP
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS bot_groups (
-            chat_id TEXT PRIMARY KEY,
-            added_at TIMESTAMP
-        )
-        """
-    )
+    for statement in SCHEMA_STATEMENTS:
+        conn.execute(statement)
     conn.commit()
 
 

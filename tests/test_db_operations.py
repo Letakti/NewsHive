@@ -1,0 +1,113 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import storage.db as db
+
+
+class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self._db_path = str(Path(self._tmpdir.name) / "test.db")
+        patcher = patch.object(db, "DB_PATH", self._db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        await db.init_db()
+
+    async def test_init_db_enables_wal_and_is_idempotent(self) -> None:
+        await db.init_db()
+        await db.init_db()
+
+        conn = sqlite3.connect(self._db_path)
+        try:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(journal_mode.lower(), "wal")
+
+    async def test_update_preferences_defaults_for_new_user(self) -> None:
+        prefs = await db.update_preferences("100", max_items_per_push=4)
+
+        self.assertEqual(
+            prefs,
+            {
+                "delivery_mode": "stream",
+                "max_items_per_push": 4,
+                "only_top_news": True,
+                "quiet_hours": {"start": 23, "end": 7},
+            },
+        )
+
+    async def test_partial_update_preserves_other_preferences(self) -> None:
+        await db.update_preferences(
+            "100",
+            delivery_mode="digest",
+            max_items_per_push=5,
+            only_top_news=False,
+            quiet_hours_start=22,
+            quiet_hours_end=8,
+        )
+
+        prefs = await db.update_preferences("100", max_items_per_push=7)
+
+        self.assertEqual(
+            prefs,
+            {
+                "delivery_mode": "digest",
+                "max_items_per_push": 7,
+                "only_top_news": False,
+                "quiet_hours": {"start": 22, "end": 8},
+            },
+        )
+
+        prefs = await db.update_preferences("100", quiet_hours_start=0)
+        self.assertEqual(
+            prefs,
+            {
+                "delivery_mode": "digest",
+                "max_items_per_push": 7,
+                "only_top_news": False,
+                "quiet_hours": {"start": 0, "end": 8},
+            },
+        )
+
+    async def test_update_preferences_isolated_between_users(self) -> None:
+        await db.update_preferences("1", delivery_mode="digest")
+        prefs = await db.update_preferences("2", only_top_news=False)
+
+        self.assertEqual(prefs["delivery_mode"], "stream")
+        self.assertFalse(prefs["only_top_news"])
+
+        prefs_user_1 = await db.get_preferences("1")
+        self.assertEqual(prefs_user_1["delivery_mode"], "digest")
+        self.assertTrue(prefs_user_1["only_top_news"])
+
+    async def test_add_duplicate_and_remove_user_source(self) -> None:
+        self.assertTrue(await db.add_user_source("100", "My Feed", "https://example.com/rss"))
+        self.assertFalse(await db.add_user_source("100", "My Feed", "https://example.com/rss"))
+
+        sources = await db.get_user_sources_for_user("100")
+        self.assertEqual(sources, {"My Feed": "https://example.com/rss"})
+        self.assertEqual(await db.get_user_sources_for_user("200"), {})
+
+        self.assertTrue(await db.remove_user_source("100", "My Feed"))
+        self.assertFalse(await db.remove_user_source("100", "My Feed"))
+        self.assertEqual(await db.get_user_sources_for_user("100"), {})
+
+    async def test_bot_groups_lifecycle(self) -> None:
+        self.assertEqual(await db.get_bot_group_ids(), [])
+
+        await db.add_bot_group("-1001")
+        await db.add_bot_group("-1001")
+        await db.add_bot_group("-1002")
+        self.assertEqual(sorted(await db.get_bot_group_ids()), ["-1001", "-1002"])
+
+        await db.remove_bot_group("-1001")
+        self.assertEqual(await db.get_bot_group_ids(), ["-1002"])
+
+
+if __name__ == "__main__":
+    unittest.main()

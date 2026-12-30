@@ -12,7 +12,6 @@ from storage.db import (
     get_bot_group_ids,
     get_preferences as db_get_preferences,
     get_user_sources_for_user,
-    init_db,
     remove_user_source as db_remove_user_source,
     update_preferences as db_update_preferences,
 )
@@ -78,12 +77,10 @@ def _normalize_preferences(raw: dict | None) -> dict:
 
 
 async def get_preferences(chat_id: str) -> dict:
-    await init_db()
     return _normalize_preferences(await db_get_preferences(str(chat_id)))
 
 
 async def update_preferences(chat_id: str, **updates):
-    await init_db()
     payload = {}
     if "quiet_hours_start" in updates:
         payload["quiet_hours_start"] = int(updates["quiet_hours_start"]) % 24
@@ -98,7 +95,6 @@ async def update_preferences(chat_id: str, **updates):
 
 async def add_user_source(user_id: str, name: str, url: str):
     """Добавляет источник для конкретного пользователя"""
-    await init_db()
     if not await db_add_user_source(user_id, name, url):
         return "⚠️ У вас уже есть такой источник!"
     return f"✅ Источник {name} добавлен в вашу коллекцию!"
@@ -118,14 +114,12 @@ async def get_random_news(user_id: str):
 
 async def get_user_sources(user_id: str):
     """Возвращает все источники пользователя (стандартные + свои)"""
-    await init_db()
     user_sources = await get_user_sources_for_user(str(user_id))
     return {**NEWS_SOURCES, **user_sources}  # Объединяем словари
 
 
 async def get_custom_user_sources(user_id: str) -> dict:
     """Возвращает только пользовательские источники (без стандартных)."""
-    await init_db()
     return await get_user_sources_for_user(str(user_id))
 
 async def get_latest_news(user_id: str, source: str, is_category: bool = False) -> list:
@@ -187,20 +181,13 @@ def build_digest_message(news_items: list[str]) -> str:
 
 
 async def send_auto_news(bot: Bot):
-    await init_db()
     while True:
         try:
             group_ids = await get_bot_group_ids()
             
-            # Отправляем новость в каждую группу с учетом настроек
+            # Отправляем новости в каждую группу с учетом настроек
             for chat_id in group_ids:
                 try:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=news[0],
-                        parse_mode="HTML",
-                        disable_web_page_preview=True,
-                    )
                     preferences = await get_preferences(chat_id)
                     if _is_quiet_time(preferences["quiet_hours"]):
                         logger.info(f"Авторассылка для {chat_id} пропущена: тихие часы")
@@ -242,7 +229,6 @@ async def send_auto_news(bot: Bot):
 
 async def remove_user_source(user_id: str, source_name: str):
     """Удаляет источник пользователя"""
-    await init_db()
     if not await db_remove_user_source(user_id, source_name):
         return "❌ Этот источник нельзя удалить (он стандартный или отсутствует)"
     return f"✅ Источник '{source_name}' удален!"

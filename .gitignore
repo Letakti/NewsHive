@@ -1,5 +1,7 @@
 # Папки
 .venv/
+venv/
+.idea/
 __pycache__/
 
 # Файлы

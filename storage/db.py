@@ -1,6 +1,6 @@
 import asyncio
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import unquote, urlparse
 
 import aiosqlite
@@ -13,6 +13,36 @@ from config import (
     SQLITE_PATH,
 )
 from logger import logger
+
+
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS user_sources (
+        user_id TEXT,
+        source_name TEXT,
+        source_url TEXT,
+        created_at TIMESTAMP,
+        UNIQUE(user_id, source_name)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_preferences (
+        user_id TEXT PRIMARY KEY,
+        delivery_mode TEXT,
+        max_items_per_push INTEGER,
+        only_top_news BOOLEAN,
+        quiet_start INTEGER,
+        quiet_end INTEGER,
+        updated_at TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bot_groups (
+        chat_id TEXT PRIMARY KEY,
+        added_at TIMESTAMP
+    )
+    """,
+)
 
 
 def _resolve_db_path() -> str:
@@ -39,12 +69,14 @@ _DB_SEMAPHORE = asyncio.Semaphore(max(1, DB_POOL_SIZE))
 
 
 def _utc_now() -> str:
-    return datetime.utcnow().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 async def _connect() -> aiosqlite.Connection:
     conn = await aiosqlite.connect(DB_PATH, timeout=DB_CONNECT_TIMEOUT_SECONDS)
     await conn.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
+    await conn.execute("PRAGMA synchronous = NORMAL")
+    await conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -52,52 +84,25 @@ async def init_db() -> None:
     async with _DB_SEMAPHORE:
         conn = await _connect()
         try:
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_sources (
-                    user_id TEXT,
-                    source_name TEXT,
-                    source_url TEXT,
-                    created_at TIMESTAMP,
-                    UNIQUE(user_id, source_name)
-                )
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS user_preferences (
-                    user_id TEXT PRIMARY KEY,
-                    delivery_mode TEXT,
-                    max_items_per_push INTEGER,
-                    only_top_news BOOLEAN,
-                    quiet_start INTEGER,
-                    quiet_end INTEGER,
-                    updated_at TIMESTAMP
-                )
-                """
-            )
-            await conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS bot_groups (
-                    chat_id TEXT PRIMARY KEY,
-                    added_at TIMESTAMP
-                )
-                """
-            )
+            await conn.execute("PRAGMA journal_mode = WAL")
+            for statement in SCHEMA_STATEMENTS:
+                await conn.execute(statement)
             await conn.commit()
         finally:
             await conn.close()
 
 
-async def _execute_write(query: str, params: tuple = ()) -> aiosqlite.Cursor:
+async def _execute_write(query: str, params: tuple = ()) -> int:
+    """Выполняет запись и возвращает rowcount (без использования курсора после закрытия соединения)."""
     try:
         async with _DB_SEMAPHORE:
             conn = await _connect()
             try:
                 await conn.execute("BEGIN")
                 cursor = await conn.execute(query, params)
+                rowcount = cursor.rowcount
                 await conn.commit()
-                return cursor
+                return rowcount
             finally:
                 await conn.close()
     except sqlite3.Error as exc:
@@ -132,7 +137,7 @@ async def get_user_sources_for_user(user_id: str) -> dict[str, str]:
 
 async def add_user_source(user_id: str, source_name: str, source_url: str) -> bool:
     try:
-        cursor = await _execute_write(
+        rowcount = await _execute_write(
             """
             INSERT INTO user_sources (user_id, source_name, source_url, created_at)
             VALUES (?, ?, ?, ?)
@@ -140,51 +145,17 @@ async def add_user_source(user_id: str, source_name: str, source_url: str) -> bo
             """,
             (str(user_id), source_name, source_url, _utc_now()),
         )
-        return cursor.rowcount > 0
+        return rowcount > 0
     except sqlite3.IntegrityError:
         return False
 
 
 async def remove_user_source(user_id: str, source_name: str) -> bool:
-    cursor = await _execute_write(
+    rowcount = await _execute_write(
         "DELETE FROM user_sources WHERE user_id = ? AND source_name = ?",
         (str(user_id), source_name),
     )
-    return cursor.rowcount > 0
-
-
-async def load_user_preferences() -> dict[str, dict]:
-    query = """
-            SELECT user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
-            FROM user_preferences
-            """
-    try:
-        async with _DB_SEMAPHORE:
-            conn = await _connect()
-            try:
-                rows = await (
-                    await conn.execute(
-                        """
-                        SELECT user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
-                        FROM user_preferences
-                        """,
-                    )
-                ).fetchall()
-            finally:
-                await conn.close()
-    except sqlite3.Error as exc:
-        _log_db_error(query, (), exc)
-        return {}
-
-    return {
-        user_id: {
-            "delivery_mode": delivery_mode,
-            "max_items_per_push": max_items_per_push,
-            "only_top_news": bool(only_top_news),
-            "quiet_hours": {"start": quiet_start, "end": quiet_end},
-        }
-        for user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end in rows
-    }
+    return rowcount > 0
 
 
 async def get_preferences(user_id: str) -> dict | None:
@@ -226,68 +197,42 @@ async def get_preferences(user_id: str) -> dict | None:
     }
 
 
-async def save_user_preferences(user_id: str, preferences: dict) -> None:
+async def update_preferences(user_id: str, **updates) -> dict | None:
+    delivery_mode = updates.get("delivery_mode")
+    max_items = updates.get("max_items_per_push")
+    only_top = updates.get("only_top_news")
+    only_top_value = int(only_top) if only_top is not None else None
+    quiet_start = updates.get("quiet_hours_start")
+    quiet_end = updates.get("quiet_hours_end")
+
+    # При INSERT используем значения по умолчанию для незаданных полей,
+    # а при ON CONFLICT обновляем только те поля, для которых передано значение.
     await _execute_write(
         """
         INSERT INTO user_preferences (
             user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
-            delivery_mode = excluded.delivery_mode,
-            max_items_per_push = excluded.max_items_per_push,
-            only_top_news = excluded.only_top_news,
-            quiet_start = excluded.quiet_start,
-            quiet_end = excluded.quiet_end,
+            delivery_mode = COALESCE(?, user_preferences.delivery_mode),
+            max_items_per_push = COALESCE(?, user_preferences.max_items_per_push),
+            only_top_news = COALESCE(?, user_preferences.only_top_news),
+            quiet_start = COALESCE(?, user_preferences.quiet_start),
+            quiet_end = COALESCE(?, user_preferences.quiet_end),
             updated_at = excluded.updated_at
         """,
         (
             str(user_id),
-            preferences["delivery_mode"],
-            preferences["max_items_per_push"],
-            int(preferences["only_top_news"]),
-            preferences["quiet_hours"]["start"],
-            preferences["quiet_hours"]["end"],
+            delivery_mode if delivery_mode is not None else "stream",
+            max_items if max_items is not None else 3,
+            only_top_value if only_top_value is not None else 1,
+            quiet_start if quiet_start is not None else 23,
+            quiet_end if quiet_end is not None else 7,
             _utc_now(),
-        ),
-    )
-
-
-async def update_preferences(user_id: str, **updates) -> dict | None:
-    delivery_mode = updates.get("delivery_mode")
-    max_items = updates.get("max_items_per_push")
-    only_top = updates.get("only_top_news")
-    quiet_start = updates.get("quiet_hours_start")
-    quiet_end = updates.get("quiet_hours_end")
-
-    await _execute_write(
-        """
-        INSERT INTO user_preferences (
-            user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, updated_at
-        ) VALUES (
-            ?,
-            COALESCE(?, 'stream'),
-            COALESCE(?, 3),
-            COALESCE(?, 1),
-            COALESCE(?, 23),
-            COALESCE(?, 7),
-            ?
-        )
-        ON CONFLICT(user_id) DO UPDATE SET
-            delivery_mode = COALESCE(excluded.delivery_mode, user_preferences.delivery_mode),
-            max_items_per_push = COALESCE(excluded.max_items_per_push, user_preferences.max_items_per_push),
-            only_top_news = COALESCE(excluded.only_top_news, user_preferences.only_top_news),
-            quiet_start = COALESCE(excluded.quiet_start, user_preferences.quiet_start),
-            quiet_end = COALESCE(excluded.quiet_end, user_preferences.quiet_end),
-            updated_at = excluded.updated_at
-        """,
-        (
-            str(user_id),
             delivery_mode,
             max_items,
-            int(only_top) if only_top is not None else None,
+            only_top_value,
             quiet_start,
             quiet_end,
-            _utc_now(),
         ),
     )
     return await get_preferences(user_id)
