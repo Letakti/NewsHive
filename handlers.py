@@ -10,6 +10,7 @@ from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from parser import (
+    AUTO_SCHEDULES,
     add_user_source,
     get_preferences,
     get_user_sources,
@@ -388,6 +389,14 @@ async def handle_feed_preferences(callback: CallbackQuery):
         await update_preferences(
             chat_id, auto_delivery_enabled=not current["auto_delivery_enabled"]
         )
+    elif action == "cycle_schedule":
+        current_schedule = current.get("auto_schedule", AUTO_SCHEDULES[0])
+        try:
+            index = AUTO_SCHEDULES.index(current_schedule)
+        except ValueError:
+            index = 0
+        next_schedule = AUTO_SCHEDULES[(index + 1) % len(AUTO_SCHEDULES)]
+        await update_preferences(chat_id, auto_schedule=next_schedule)
     elif action == "toggle_delivery":
         new_mode = "digest" if current["delivery_mode"] == "stream" else "stream"
         await update_preferences(chat_id, delivery_mode=new_mode)

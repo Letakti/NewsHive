@@ -39,6 +39,8 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "only_top_news": True,
                 "quiet_hours": {"start": 23, "end": 7},
                 "auto_delivery_enabled": False,
+                "auto_schedule": "hourly",
+                "last_auto_slot": None,
             },
         )
 
@@ -62,6 +64,8 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "only_top_news": False,
                 "quiet_hours": {"start": 22, "end": 8},
                 "auto_delivery_enabled": False,
+                "auto_schedule": "hourly",
+                "last_auto_slot": None,
             },
         )
 
@@ -74,8 +78,26 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 "only_top_news": False,
                 "quiet_hours": {"start": 0, "end": 8},
                 "auto_delivery_enabled": False,
+                "auto_schedule": "hourly",
+                "last_auto_slot": None,
             },
         )
+
+    async def test_auto_schedule_and_slot_are_persisted(self) -> None:
+        await db.update_preferences("100", auto_delivery_enabled=True)
+        prefs = await db.update_preferences("100", auto_schedule="every_3_hours")
+        self.assertEqual(prefs["auto_schedule"], "every_3_hours")
+        self.assertTrue(prefs["auto_delivery_enabled"])
+        self.assertIsNone(prefs["last_auto_slot"])
+
+        await db.set_auto_slot("100", "3h:2026-12-30T12")
+        prefs = await db.get_preferences("100")
+        self.assertEqual(prefs["last_auto_slot"], "3h:2026-12-30T12")
+
+        # Смена расписания не сбрасывает отметку слота и остальные настройки.
+        prefs = await db.update_preferences("100", auto_schedule="morning_evening")
+        self.assertEqual(prefs["auto_schedule"], "morning_evening")
+        self.assertEqual(prefs["last_auto_slot"], "3h:2026-12-30T12")
 
     async def test_auto_delivery_requires_explicit_enable(self) -> None:
         await db.update_preferences("42", max_items_per_push=2)
@@ -132,6 +154,8 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(prefs["max_items_per_push"], 4)
             self.assertEqual(prefs["quiet_hours"], {"start": 22, "end": 8})
             self.assertFalse(prefs["auto_delivery_enabled"])
+            self.assertEqual(prefs["auto_schedule"], "hourly")
+            self.assertIsNone(prefs["last_auto_slot"])
             self.assertEqual(enabled, [])
 
             conn = sqlite3.connect(old_path)
@@ -148,8 +172,10 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            self.assertEqual(versions, [1])
+            self.assertEqual(versions, [1, 2])
             self.assertIn("auto_delivery_enabled", columns)
+            self.assertIn("auto_schedule", columns)
+            self.assertIn("last_auto_slot", columns)
 
     async def test_update_preferences_isolated_between_users(self) -> None:
         await db.update_preferences("1", delivery_mode="digest")

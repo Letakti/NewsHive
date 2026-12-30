@@ -11,7 +11,7 @@ import feedparser
 from aiogram import Bot
 from aiogram.types import LinkPreviewOptions
 
-from config import NEWS_CATEGORIES, NEWS_SOURCES
+from config import AUTO_CHECK_INTERVAL, NEWS_CATEGORIES, NEWS_SOURCES
 from formatters import MSK_TZ, format_digest_messages, format_stream_news, now_msk
 from logger import logger
 from storage.db import (
@@ -22,8 +22,23 @@ from storage.db import (
     get_user_sources_for_user,
     mark_links_sent,
     remove_user_source as db_remove_user_source,
+    set_auto_slot as db_set_auto_slot,
     update_preferences as db_update_preferences,
 )
+
+SCHEDULE_HOURLY = "hourly"
+SCHEDULE_EVERY_3_HOURS = "every_3_hours"
+SCHEDULE_MORNING_EVENING = "morning_evening"
+AUTO_SCHEDULES = (SCHEDULE_HOURLY, SCHEDULE_EVERY_3_HOURS, SCHEDULE_MORNING_EVENING)
+SCHEDULE_LABELS = {
+    SCHEDULE_HOURLY: "Каждый час",
+    SCHEDULE_EVERY_3_HOURS: "Каждые 3 часа",
+    SCHEDULE_MORNING_EVENING: "Утром и вечером",
+}
+MORNING_START_HOUR = 7
+MORNING_END_HOUR = 12
+EVENING_START_HOUR = 18
+EVENING_END_HOUR = 23
 
 DEFAULT_PREFERENCES = {
     "delivery_mode": "stream",
@@ -31,6 +46,8 @@ DEFAULT_PREFERENCES = {
     "only_top_news": True,
     "quiet_hours": {"start": 23, "end": 7},
     "auto_delivery_enabled": False,
+    "auto_schedule": SCHEDULE_HOURLY,
+    "last_auto_slot": None,
 }
 
 _MAX_FEED_ITEMS = 5
@@ -124,6 +141,10 @@ def _normalize_preferences(raw: dict | None) -> dict:
     except (TypeError, ValueError):
         max_items = DEFAULT_PREFERENCES["max_items_per_push"]
 
+    auto_schedule = data.get("auto_schedule")
+    if auto_schedule not in AUTO_SCHEDULES:
+        auto_schedule = DEFAULT_PREFERENCES["auto_schedule"]
+
     return {
         "delivery_mode": delivery_mode,
         "max_items_per_push": max_items,
@@ -132,6 +153,8 @@ def _normalize_preferences(raw: dict | None) -> dict:
         "auto_delivery_enabled": bool(
             data.get("auto_delivery_enabled", DEFAULT_PREFERENCES["auto_delivery_enabled"])
         ),
+        "auto_schedule": auto_schedule,
+        "last_auto_slot": data.get("last_auto_slot") or None,
     }
 
 
@@ -145,12 +168,48 @@ async def update_preferences(chat_id: str, **updates):
         payload["quiet_hours_start"] = int(updates["quiet_hours_start"]) % 24
     if "quiet_hours_end" in updates:
         payload["quiet_hours_end"] = int(updates["quiet_hours_end"]) % 24
-    for key in {"delivery_mode", "max_items_per_push", "only_top_news", "auto_delivery_enabled"}:
+    for key in {
+        "delivery_mode",
+        "max_items_per_push",
+        "only_top_news",
+        "auto_delivery_enabled",
+        "auto_schedule",
+    }:
         if key in updates:
             payload[key] = updates[key]
 
     updated = await db_update_preferences(str(chat_id), **payload)
     return _normalize_preferences(updated)
+
+
+def _as_msk(now: datetime | None = None) -> datetime:
+    if now is None:
+        return now_msk()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=MSK_TZ)
+    return now.astimezone(MSK_TZ)
+
+
+def current_auto_slot(schedule: str, now: datetime | None = None) -> str | None:
+    """Идентификатор текущего окна расписания по МСК; None — сейчас окно не активно."""
+    current = _as_msk(now)
+    date = current.strftime("%Y-%m-%d")
+    if schedule == SCHEDULE_HOURLY:
+        return f"hourly:{date}T{current.hour:02d}"
+    if schedule == SCHEDULE_EVERY_3_HOURS:
+        block = (current.hour // 3) * 3
+        return f"3h:{date}T{block:02d}"
+    if schedule == SCHEDULE_MORNING_EVENING:
+        if MORNING_START_HOUR <= current.hour < MORNING_END_HOUR:
+            return f"me:{date}:morning"
+        if EVENING_START_HOUR <= current.hour < EVENING_END_HOUR:
+            return f"me:{date}:evening"
+        return None
+    return None
+
+
+async def mark_auto_slot(chat_id: str, slot: str | None) -> None:
+    await db_set_auto_slot(str(chat_id), slot)
 
 
 async def add_user_source(user_id: str, name: str, url: str):
@@ -289,6 +348,7 @@ async def send_auto_news(bot: Bot):
 
     while True:
         try:
+            current = now_msk()
             chat_ids = await get_auto_delivery_chat_ids()
 
             # Отправляем новости в каждый чат с явно включенной авторассылкой
@@ -297,7 +357,14 @@ async def send_auto_news(bot: Bot):
                     preferences = await get_preferences(chat_id)
                     if not preferences["auto_delivery_enabled"]:
                         continue
-                    if _is_quiet_time(preferences["quiet_hours"]):
+                    slot = current_auto_slot(
+                        preferences.get("auto_schedule", SCHEDULE_HOURLY), now=current
+                    )
+                    if slot is None:
+                        continue
+                    if preferences.get("last_auto_slot") == slot:
+                        continue
+                    if _is_quiet_time(preferences["quiet_hours"], now=current):
                         logger.info(f"Авторассылка для {chat_id} пропущена: тихие часы")
                         continue
 
@@ -316,6 +383,7 @@ async def send_auto_news(bot: Bot):
                     fresh = [item for item in candidates if item.get("link") not in sent_links][:limit]
                     if not fresh:
                         logger.info(f"Авторассылка пропущена для {chat_id}: нет новых новостей")
+                        await mark_auto_slot(chat_id, slot)
                         continue
 
                     if preferences["delivery_mode"] == "digest":
@@ -337,14 +405,15 @@ async def send_auto_news(bot: Bot):
                                 reply_markup=stream_news_keyboard(item["link"]),
                             )
                             await mark_links_sent(chat_id, [item["link"]])
+                    await mark_auto_slot(chat_id, slot)
                 except Exception as e:
                     logger.error(f"Ошибка отправки в чат {chat_id}: {e}")
 
         except Exception as e:
             logger.error(f"Ошибка в автоотправке: {e}")
 
-        # Ждем 1 час
-        await asyncio.sleep(3600)
+        # Проверяем расписание каждые AUTO_CHECK_INTERVAL секунд
+        await asyncio.sleep(AUTO_CHECK_INTERVAL)
 
 
 async def remove_user_source(user_id: str, source_name: str):

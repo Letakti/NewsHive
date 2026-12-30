@@ -176,7 +176,14 @@ def _format_hour(value, default: int) -> str:
 
 async def check_auto_deliveries() -> dict:
     """Сухой прогон авторассылки: чаты с включенной рассылкой, настройки, тихие часы и что уйдёт при следующем цикле."""
-    from parser import _is_quiet_time, get_auto_news, get_preferences
+    from parser import (
+        SCHEDULE_HOURLY,
+        SCHEDULE_LABELS,
+        _is_quiet_time,
+        current_auto_slot,
+        get_auto_news,
+        get_preferences,
+    )
 
     current = _current_msk()
     group_ids = await db.get_auto_delivery_chat_ids()
@@ -189,6 +196,9 @@ async def check_auto_deliveries() -> dict:
         quiet_now = _is_quiet_time(quiet, now=current)
         stats = await db.get_sent_news_stats(chat_id)
         last_sent = to_msk(stats["last_sent_at"]) if stats["last_sent_at"] else None
+        schedule = preferences.get("auto_schedule", SCHEDULE_HOURLY)
+        slot = current_auto_slot(schedule, now=current)
+        slot_done = bool(slot and preferences.get("last_auto_slot") == slot)
 
         entry = {
             "chat_id": chat_id,
@@ -198,10 +208,15 @@ async def check_auto_deliveries() -> dict:
             "only_top_news": preferences["only_top_news"],
             "quiet_hours": quiet,
             "quiet_now": quiet_now,
+            "auto_schedule": schedule,
+            "auto_schedule_label": SCHEDULE_LABELS.get(schedule, schedule),
+            "current_slot": slot,
+            "last_auto_slot": preferences.get("last_auto_slot"),
+            "slot_done": slot_done,
             "sent_links_count": stats["count"],
             "last_sent_at": stats["last_sent_at"],
             "last_sent_msk": last_sent.strftime("%d.%m %H:%M") if last_sent else None,
-            "action": "quiet" if quiet_now else "pending",
+            "action": "pending",
             "candidates_count": None,
             "already_sent_count": None,
             "fresh_count": None,
@@ -210,7 +225,13 @@ async def check_auto_deliveries() -> dict:
             "error": None,
         }
 
-        if not quiet_now:
+        if slot is None:
+            entry["action"] = "off_schedule"
+        elif slot_done:
+            entry["action"] = "already_done"
+        elif quiet_now:
+            entry["action"] = "quiet"
+        else:
             try:
                 if preferences["only_top_news"]:
                     candidates = await get_auto_news(
@@ -370,6 +391,8 @@ AUTO_ACTION_LABELS = {
     "empty": "⚠️ источники не вернули новостей",
     "error": "❌ ошибка проверки",
     "pending": "… проверка не выполнена",
+    "already_done": "☑️ слот уже обработан",
+    "off_schedule": "🕒 вне окна расписания",
 }
 
 
@@ -402,6 +425,8 @@ def format_auto_text(report: dict) -> str:
         lines.append(
             f"Режим: {mode}, макс. {_esc(group.get('max_items_per_push'))}, только топ: {top}"
         )
+        schedule_label = group.get("auto_schedule_label") or group.get("auto_schedule") or "—"
+        lines.append(f"Расписание: {_esc(schedule_label)} (МСК)")
         quiet_state = "сейчас действуют" if group.get("quiet_now") else "сейчас не действуют"
         lines.append(f"Тихие часы: {quiet_range} МСК ({quiet_state})")
         sent_line = f"Отправлено ссылок: {group.get('sent_links_count', 0)}"
@@ -892,7 +917,9 @@ async function checkAuto() {
       no_fresh: '🔁 новых новостей нет',
       empty: '⚠️ источники не вернули новостей',
       error: '❌ ошибка проверки',
-      pending: '… проверка не выполнена'
+      pending: '… проверка не выполнена',
+      already_done: '☑️ слот уже обработан',
+      off_schedule: '🕒 вне окна расписания'
     };
     let out = '<p class="muted">Проверено: ' + esc(data.now_msk) +
       ' МСК. Это сухой прогон — сообщения не отправляются.</p>';
@@ -921,11 +948,16 @@ async function checkAuto() {
           detail = 'источники не вернули новостей';
         } else if (g.action === 'quiet') {
           detail = 'рассылка пропускается до окончания тихих часов';
+        } else if (g.action === 'off_schedule') {
+          detail = 'сейчас не окно выбранного расписания';
+        } else if (g.action === 'already_done') {
+          detail = 'в текущем окне уже отработано — повтора не будет';
         }
         const sent = esc(g.sent_links_count) + (g.last_sent_msk ? ', последняя ' + esc(g.last_sent_msk) : '');
         return '<tr><td><b>' + esc(g.chat_id) + '</b></td><td>' + status +
           '<div class="muted">' + detail + '</div></td><td>' + esc(mode) +
           ' · макс. ' + esc(g.max_items_per_push) + ' · топ: ' + (g.only_top_news ? 'да' : 'нет') +
+          ' · ' + esc(g.auto_schedule_label || g.auto_schedule || '—') +
           '</td><td>' + quietRange + '</td><td>' + sent + '</td></tr>';
       }).join('');
       out += '<table><thead><tr><th>Чат</th><th>Статус и детали</th><th>Режим</th><th>Тихие часы (МСК)</th><th>Отправлено ссылок</th></tr></thead><tbody>' +

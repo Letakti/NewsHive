@@ -1,6 +1,10 @@
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from config import NEWS_SOURCES, NEWS_CATEGORIES
-from parser import get_custom_user_sources, get_user_sources
+from parser import (
+    SCHEDULE_LABELS,
+    get_custom_user_sources,
+    get_user_sources,
+)
 
 def main_menu():
     """Главное меню"""
@@ -26,10 +30,13 @@ def feed_settings_menu(preferences: dict):
     top_only = "Да" if preferences["only_top_news"] else "Нет"
     quiet_hours = preferences["quiet_hours"]
     auto_enabled = "Вкл" if preferences.get("auto_delivery_enabled") else "Выкл"
+    schedule = preferences.get("auto_schedule", "hourly")
+    schedule_label = SCHEDULE_LABELS.get(schedule, SCHEDULE_LABELS["hourly"])
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=f"Авторассылка в этот чат: {auto_enabled}", callback_data="prefs:toggle_auto")],
+            [InlineKeyboardButton(text=f"Расписание: {schedule_label}", callback_data="prefs:cycle_schedule")],
             [InlineKeyboardButton(text=f"Режим доставки: {delivery_mode}", callback_data="prefs:toggle_delivery")],
             [InlineKeyboardButton(text=f"Макс. новостей: {preferences['max_items_per_push']}", callback_data="prefs:cycle_max")],
             [InlineKeyboardButton(text=f"Только топ-новости: {top_only}", callback_data="prefs:toggle_top")],

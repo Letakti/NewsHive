@@ -34,6 +34,9 @@ DB_BUSY_TIMEOUT_MS = int(os.getenv("DB_BUSY_TIMEOUT_MS", "5000"))
 # Интервал автообновления (в секундах)
 AUTO_UPDATE_INTERVAL = 6 * 60 * 60  # Каждые 6 часов
 
+# Как часто проверять расписание авторассылки (в секундах)
+AUTO_CHECK_INTERVAL = int(os.getenv("AUTO_CHECK_INTERVAL", "300"))
+
 
 def _parse_admin_ids(raw: str) -> set[str]:
     return {part.strip() for part in raw.replace(",", " ").split() if part.strip()}

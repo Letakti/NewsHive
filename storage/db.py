@@ -25,6 +25,14 @@ SCHEMA_MIGRATIONS = (
             "ALTER TABLE user_preferences ADD COLUMN auto_delivery_enabled INTEGER NOT NULL DEFAULT 0",
         ),
     ),
+    (
+        2,
+        "auto_delivery_schedule",
+        (
+            "ALTER TABLE user_preferences ADD COLUMN auto_schedule TEXT NOT NULL DEFAULT 'hourly'",
+            "ALTER TABLE user_preferences ADD COLUMN last_auto_slot TEXT",
+        ),
+    ),
 )
 
 SCHEMA_STATEMENTS = (
@@ -226,7 +234,8 @@ async def remove_user_source(user_id: str, source_name: str) -> bool:
 
 
 _PREFERENCES_COLUMNS = (
-    "delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, auto_delivery_enabled"
+    "delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end, "
+    "auto_delivery_enabled, auto_schedule, last_auto_slot"
 )
 
 
@@ -238,6 +247,8 @@ def _preferences_from_row(row) -> dict:
         quiet_start,
         quiet_end,
         auto_delivery_enabled,
+        auto_schedule,
+        last_auto_slot,
     ) = row
     return {
         "delivery_mode": delivery_mode,
@@ -245,6 +256,8 @@ def _preferences_from_row(row) -> dict:
         "only_top_news": bool(only_top_news),
         "quiet_hours": {"start": quiet_start, "end": quiet_end},
         "auto_delivery_enabled": bool(auto_delivery_enabled),
+        "auto_schedule": auto_schedule or "hourly",
+        "last_auto_slot": last_auto_slot,
     }
 
 
@@ -292,6 +305,7 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
     quiet_end = updates.get("quiet_hours_end")
     auto_enabled = updates.get("auto_delivery_enabled")
     auto_value = int(bool(auto_enabled)) if auto_enabled is not None else None
+    auto_schedule = updates.get("auto_schedule")
 
     # При INSERT используем значения по умолчанию для незаданных полей,
     # а при ON CONFLICT обновляем только те поля, для которых передано значение.
@@ -299,8 +313,8 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
         """
         INSERT INTO user_preferences (
             user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end,
-            auto_delivery_enabled, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            auto_delivery_enabled, auto_schedule, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id) DO UPDATE SET
             delivery_mode = COALESCE(?, user_preferences.delivery_mode),
             max_items_per_push = COALESCE(?, user_preferences.max_items_per_push),
@@ -308,6 +322,7 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
             quiet_start = COALESCE(?, user_preferences.quiet_start),
             quiet_end = COALESCE(?, user_preferences.quiet_end),
             auto_delivery_enabled = COALESCE(?, user_preferences.auto_delivery_enabled),
+            auto_schedule = COALESCE(?, user_preferences.auto_schedule),
             updated_at = excluded.updated_at
         """,
         (
@@ -318,6 +333,7 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
             quiet_start if quiet_start is not None else 23,
             quiet_end if quiet_end is not None else 7,
             auto_value if auto_value is not None else 0,
+            auto_schedule if auto_schedule is not None else "hourly",
             _utc_now(),
             delivery_mode,
             max_items,
@@ -325,9 +341,17 @@ async def update_preferences(user_id: str, **updates) -> dict | None:
             quiet_start,
             quiet_end,
             auto_value,
+            auto_schedule,
         ),
     )
     return await get_preferences(user_id)
+
+
+async def set_auto_slot(chat_id: str, slot: str | None) -> None:
+    await _execute_write(
+        "UPDATE user_preferences SET last_auto_slot = ? WHERE user_id = ?",
+        (slot, str(chat_id)),
+    )
 
 
 async def get_auto_delivery_chat_ids() -> list[str]:

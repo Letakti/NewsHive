@@ -359,6 +359,48 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["groups_count"], 0)
         auto_mock.assert_not_awaited()
 
+    async def test_morning_evening_outside_window_is_off_schedule(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001",
+            auto_delivery_enabled=True,
+            auto_schedule="morning_evening",
+        )
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_auto_news", AsyncMock()) as auto_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "off_schedule")
+        self.assertEqual(group["auto_schedule_label"], "Утром и вечером")
+        self.assertIsNone(group["current_slot"])
+        self.assertEqual(group["would_send_messages"], 0)
+        auto_mock.assert_not_awaited()
+
+    async def test_already_done_slot_is_not_checked(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001",
+            auto_delivery_enabled=True,
+            auto_schedule="every_3_hours",
+        )
+        await db.set_auto_slot("-1001", "3h:2026-12-30T12")
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12, 30)), \
+             patch.object(parser_module, "get_auto_news", AsyncMock()) as auto_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "already_done")
+        self.assertTrue(group["slot_done"])
+        self.assertEqual(group["last_auto_slot"], "3h:2026-12-30T12")
+        self.assertEqual(group["auto_schedule_label"], "Каждые 3 часа")
+        auto_mock.assert_not_awaited()
+        text = debug_panel.format_auto_text(report)
+        self.assertIn("Расписание: Каждые 3 часа", text)
+        self.assertIn("слот уже обработан", text)
+
 
 class DebugFormattingTestCase(unittest.TestCase):
     def test_format_db_text_escapes_html(self) -> None:

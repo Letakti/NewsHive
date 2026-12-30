@@ -6,14 +6,27 @@ from unittest.mock import AsyncMock, patch
 import parser as parser_module
 
 
-def _prefs(delivery_mode="stream", only_top_news=False, max_items=2, auto=True):
+def _prefs(
+    delivery_mode="stream",
+    only_top_news=False,
+    max_items=2,
+    auto=True,
+    schedule="hourly",
+    last_slot=None,
+):
     return {
         "delivery_mode": delivery_mode,
         "max_items_per_push": max_items,
         "only_top_news": only_top_news,
         "quiet_hours": {"start": 23, "end": 7},
         "auto_delivery_enabled": auto,
+        "auto_schedule": schedule,
+        "last_auto_slot": last_slot,
     }
+
+
+def _msk(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, 30, hour, minute, tzinfo=parser_module.MSK_TZ)
 
 
 def _item(index: int, source: str = "Lenta.ru") -> dict:
@@ -38,8 +51,10 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         sent_links=None,
         mark_mock=None,
         chat_ids=None,
+        now=None,
     ):
         mark_mock = mark_mock or AsyncMock()
+        slot_mock = AsyncMock()
 
         async def fake_auto_news(chat_id, *, only_top_news=True, limit=30):
             return list(top if only_top_news else general) if (top if only_top_news else general) else []
@@ -49,16 +64,19 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=chat_ids if chat_ids is not None else ["-1001"]),
         ), \
              patch.object(parser_module, "get_preferences", AsyncMock(return_value=prefs)), \
+             patch.object(parser_module, "now_msk", return_value=now or _msk(12)), \
              patch.object(parser_module, "_is_quiet_time", return_value=quiet), \
              patch.object(parser_module, "get_auto_news", side_effect=fake_auto_news) as auto_mock, \
              patch.object(
                  parser_module, "get_sent_links", AsyncMock(return_value=set(sent_links or []))
              ), \
              patch.object(parser_module, "mark_links_sent", mark_mock), \
+             patch.object(parser_module, "mark_auto_slot", slot_mock), \
              patch.object(parser_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await parser_module.send_auto_news(bot)
         self.last_auto_mock = auto_mock
+        self.last_slot_mock = slot_mock
         return mark_mock
 
     async def test_stream_mode_sends_each_item(self) -> None:
@@ -169,6 +187,186 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(bot.send_message.await_count, 0)
+
+
+class AutoScheduleTests(unittest.IsolatedAsyncioTestCase):
+    def test_current_auto_slot_hourly(self) -> None:
+        self.assertEqual(
+            parser_module.current_auto_slot("hourly", now=_msk(12, 5)),
+            "hourly:2026-12-30T12",
+        )
+        self.assertEqual(
+            parser_module.current_auto_slot("hourly", now=_msk(0, 59)),
+            "hourly:2026-12-30T00",
+        )
+
+    def test_current_auto_slot_every_three_hours(self) -> None:
+        cases = {
+            0: "3h:2026-12-30T00",
+            2: "3h:2026-12-30T00",
+            3: "3h:2026-12-30T03",
+            5: "3h:2026-12-30T03",
+            8: "3h:2026-12-30T06",
+            11: "3h:2026-12-30T09",
+            12: "3h:2026-12-30T12",
+            17: "3h:2026-12-30T15",
+            23: "3h:2026-12-30T21",
+        }
+        for hour, expected in cases.items():
+            with self.subTest(hour=hour):
+                self.assertEqual(
+                    parser_module.current_auto_slot("every_3_hours", now=_msk(hour, 30)),
+                    expected,
+                )
+
+    def test_current_auto_slot_morning_and_evening_windows(self) -> None:
+        self.assertIsNone(parser_module.current_auto_slot("morning_evening", now=_msk(6, 59)))
+        self.assertEqual(
+            parser_module.current_auto_slot("morning_evening", now=_msk(7, 0)),
+            "me:2026-12-30:morning",
+        )
+        self.assertEqual(
+            parser_module.current_auto_slot("morning_evening", now=_msk(11, 59)),
+            "me:2026-12-30:morning",
+        )
+        self.assertIsNone(parser_module.current_auto_slot("morning_evening", now=_msk(12, 0)))
+        self.assertIsNone(parser_module.current_auto_slot("morning_evening", now=_msk(17, 59)))
+        self.assertEqual(
+            parser_module.current_auto_slot("morning_evening", now=_msk(18, 0)),
+            "me:2026-12-30:evening",
+        )
+        self.assertEqual(
+            parser_module.current_auto_slot("morning_evening", now=_msk(22, 59)),
+            "me:2026-12-30:evening",
+        )
+        self.assertIsNone(parser_module.current_auto_slot("morning_evening", now=_msk(23, 0)))
+
+    def test_unknown_schedule_has_no_slot(self) -> None:
+        self.assertIsNone(parser_module.current_auto_slot("unknown", now=_msk(12)))
+
+    async def _run(self, bot, prefs, **kwargs):
+        helper = AutoNewsTestCase()
+        return await helper._run_one_iteration(bot, prefs, **kwargs), helper
+
+    async def test_hourly_marks_current_slot_after_send(self) -> None:
+        bot = AsyncMock()
+        mark, helper = await self._run(bot, _prefs(schedule="hourly"), general=[_item(1)])
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        helper.last_slot_mock.assert_awaited_once_with("-1001", "hourly:2026-12-30T12")
+
+    async def test_same_slot_is_not_repeated_after_restart(self) -> None:
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot,
+            _prefs(schedule="hourly", last_slot="hourly:2026-12-30T12"),
+            general=[_item(1)],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 0)
+        helper.last_auto_mock.assert_not_awaited()
+        helper.last_slot_mock.assert_not_awaited()
+
+    async def test_new_slot_is_sent_again(self) -> None:
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot,
+            _prefs(schedule="hourly", last_slot="hourly:2026-12-30T11"),
+            general=[_item(1)],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        helper.last_slot_mock.assert_awaited_once_with("-1001", "hourly:2026-12-30T12")
+
+    async def test_every_three_hours_respects_block(self) -> None:
+        bot = AsyncMock()
+        await self._run(
+            bot,
+            _prefs(schedule="every_3_hours", last_slot="3h:2026-12-30T12"),
+            general=[_item(1)],
+        )
+        self.assertEqual(bot.send_message.await_count, 0)
+
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot,
+            _prefs(schedule="every_3_hours", last_slot="3h:2026-12-30T09"),
+            general=[_item(1)],
+        )
+        self.assertEqual(bot.send_message.await_count, 1)
+        helper.last_slot_mock.assert_awaited_once_with("-1001", "3h:2026-12-30T12")
+
+        # 13:00 всё ещё относится к блоку 12:00.
+        bot = AsyncMock()
+        await self._run(
+            bot,
+            _prefs(schedule="every_3_hours", last_slot="3h:2026-12-30T12"),
+            general=[_item(1)],
+            now=_msk(13, 10),
+        )
+        self.assertEqual(bot.send_message.await_count, 0)
+
+    async def test_morning_evening_sends_only_in_windows(self) -> None:
+        for hour, should_send in ((8, True), (12, False), (20, True), (23, False)):
+            with self.subTest(hour=hour):
+                bot = AsyncMock()
+                mark, helper = await self._run(
+                    bot,
+                    _prefs(schedule="morning_evening"),
+                    general=[_item(1)],
+                    now=_msk(hour),
+                )
+                self.assertEqual(bot.send_message.await_count, 1 if should_send else 0)
+                self.assertEqual(helper.last_auto_mock.await_count, 1 if should_send else 0)
+
+    async def test_morning_evening_slot_not_repeated(self) -> None:
+        bot = AsyncMock()
+        await self._run(
+            bot,
+            _prefs(schedule="morning_evening", last_slot="me:2026-12-30:morning"),
+            general=[_item(1)],
+            now=_msk(9),
+        )
+        self.assertEqual(bot.send_message.await_count, 0)
+
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot,
+            _prefs(schedule="morning_evening", last_slot="me:2026-12-30:morning"),
+            general=[_item(1)],
+            now=_msk(19),
+        )
+        self.assertEqual(bot.send_message.await_count, 1)
+        helper.last_slot_mock.assert_awaited_once_with("-1001", "me:2026-12-30:evening")
+
+    async def test_quiet_hours_do_not_mark_slot(self) -> None:
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot, _prefs(schedule="hourly"), general=[_item(1)], quiet=True
+        )
+
+        self.assertEqual(bot.send_message.await_count, 0)
+        helper.last_auto_mock.assert_not_awaited()
+        helper.last_slot_mock.assert_not_awaited()
+
+    async def test_no_fresh_marks_slot_so_cycle_is_not_rechecked_every_minute(self) -> None:
+        bot = AsyncMock()
+        mark, helper = await self._run(
+            bot,
+            _prefs(schedule="hourly"),
+            general=[_item(1)],
+            sent_links=[_item(1)["link"]],
+        )
+
+        self.assertEqual(bot.send_message.await_count, 0)
+        helper.last_slot_mock.assert_awaited_once_with("-1001", "hourly:2026-12-30T12")
+
+    async def test_send_error_does_not_mark_slot(self) -> None:
+        bot = AsyncMock()
+        bot.send_message.side_effect = RuntimeError("telegram down")
+        mark, helper = await self._run(bot, _prefs(schedule="hourly"), general=[_item(1)])
+
+        helper.last_slot_mock.assert_not_awaited()
 
 
 if __name__ == "__main__":
