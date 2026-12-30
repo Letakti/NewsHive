@@ -140,14 +140,9 @@ python scripts/migrate_file_storage_to_db.py
 - Перед `start_polling` бот принудительно вызывает `delete_webhook(drop_pending_updates=True)`, чтобы не смешивать webhook/polling режимы.
 - Токен дополнительно верифицируется через `get_me()`: ожидается бот `@newshiverubot`.
 
-### Проверки окружения (docker-compose / k8s)
-
-- Для `docker-compose` сервис polling должен быть в единственном экземпляре (`deploy.replicas: 1` и без `--scale polling>1`).
-- Для Kubernetes у deployment polling укажите `spec.replicas: 1`.
-- Перед деплоем проверьте, что нет старого процесса/контейнера:
+Перед запуском проверьте, что старый процесс бота не запущен:
 
 ```bash
-docker compose ps
 ps aux | rg "python bot.py"
 ```
 
