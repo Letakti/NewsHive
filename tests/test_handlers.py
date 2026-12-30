@@ -55,5 +55,107 @@ class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Некорректная ссылка", message.answers[0][0])
 
 
+class FakeCallback:
+    def __init__(self, user_id: int, data: str, message: FakeMessage) -> None:
+        self.from_user = SimpleNamespace(id=user_id)
+        self.data = data
+        self.message = message
+        self.answer = AsyncMock()
+
+
+def _status_sample() -> dict:
+    return {
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "uptime_seconds": 10,
+        "uptime_human": "0ч 0м 10с",
+        "bot_username": "newshiverubot",
+        "lock_path": "lock",
+        "db_path": "test.db",
+        "db_size_bytes": 1024,
+        "log_file": "bot.log",
+        "log_size_bytes": 2048,
+        "user_sources_count": 1,
+        "user_preferences_count": 2,
+        "bot_groups_count": 3,
+        "news_sessions_count": 4,
+        "python_version": "3.14.0",
+        "platform": "win32",
+    }
+
+
+class DebugHandlersTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_debug_command_allowed_for_admin(self) -> None:
+        message = FakeMessage(user_id=42, text="/debug")
+        with patch.object(handlers, "ADMIN_IDS", {"42"}), \
+             patch.object(handlers, "collect_status", AsyncMock(return_value=_status_sample())):
+            await handlers.debug_command(message)
+
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("Статус NewsHive", text)
+        self.assertIn("reply_markup", kwargs)
+
+    async def test_debug_command_denied_for_non_admin(self) -> None:
+        message = FakeMessage(user_id=43, text="/debug")
+        with patch.object(handlers, "ADMIN_IDS", {"42"}), \
+             patch.object(handlers, "collect_status", AsyncMock()) as collect_mock:
+            await handlers.debug_command(message)
+
+        collect_mock.assert_not_awaited()
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("только администратору", message.answers[0][0])
+
+    async def test_debug_callback_status_edits_message(self) -> None:
+        message = FakeMessage(user_id=42)
+        message.edit_text = AsyncMock()
+        callback = FakeCallback(user_id=42, data="debug:status", message=message)
+
+        with patch.object(handlers, "ADMIN_IDS", {"42"}), \
+             patch.object(handlers, "collect_status", AsyncMock(return_value=_status_sample())):
+            await handlers.handle_debug_callback(callback)
+
+        message.edit_text.assert_awaited_once()
+        callback.answer.assert_awaited_once_with("Обновлено")
+
+    async def test_debug_callback_rss_sends_results(self) -> None:
+        message = FakeMessage(user_id=42)
+        callback = FakeCallback(user_id=42, data="debug:rss", message=message)
+        results = [
+            {
+                "name": "Feed",
+                "url": "https://example.com/rss",
+                "group": "standard",
+                "owner": None,
+                "ok": True,
+                "http_status": 200,
+                "items": 5,
+                "latency_ms": 100,
+                "error": None,
+                "first_title": "Title",
+            }
+        ]
+
+        with patch.object(handlers, "ADMIN_IDS", {"42"}), \
+             patch.object(handlers, "check_rss_sources", AsyncMock(return_value=results)):
+            await handlers.handle_debug_callback(callback)
+
+        callback.answer.assert_awaited_once_with("Проверяю RSS-источники…")
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("Проверка RSS", message.answers[0][0])
+        self.assertIn("Feed", message.answers[0][0])
+
+    async def test_debug_callback_denied_for_non_admin(self) -> None:
+        message = FakeMessage(user_id=43)
+        callback = FakeCallback(user_id=43, data="debug:logs", message=message)
+
+        with patch.object(handlers, "ADMIN_IDS", {"42"}):
+            await handlers.handle_debug_callback(callback)
+
+        callback.answer.assert_awaited_once_with(
+            "⛔ Доступ только для администратора", show_alert=True
+        )
+        self.assertEqual(message.answers, [])
+
+
 if __name__ == "__main__":
     unittest.main()

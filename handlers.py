@@ -27,10 +27,21 @@ from keyboards import (
     sources_menu,
     user_sources_menu,
 )
-from config import NEWS_CATEGORIES
+from config import ADMIN_IDS, NEWS_CATEGORIES
 from logger import logger  # Импортируем логер
 from storage.db import add_bot_group, get_user_sources_for_user, remove_bot_group
 from formatters import format_news_batch
+from debug_panel import (
+    check_rss_sources,
+    collect_db_snapshot,
+    collect_status,
+    format_db_text,
+    format_logs_chunks,
+    format_rss_text,
+    format_status_text,
+    read_log_tail,
+    split_message,
+)
 from uuid import uuid4
 
 from aiogram.filters import ChatMemberUpdatedFilter, IS_NOT_MEMBER, IS_MEMBER
@@ -350,6 +361,70 @@ async def handle_feed_preferences(callback: CallbackQuery):
     updated = await get_preferences(chat_id)
     await callback.message.edit_reply_markup(reply_markup=feed_settings_menu(updated))
     await callback.answer("Сохранено")
+
+
+def _is_admin(user_id) -> bool:
+    return str(user_id) in ADMIN_IDS
+
+
+def _debug_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статус", callback_data="debug:status"),
+                InlineKeyboardButton(text="📄 Логи", callback_data="debug:logs"),
+            ],
+            [
+                InlineKeyboardButton(text="📡 Проверить RSS", callback_data="debug:rss"),
+                InlineKeyboardButton(text="🗄 База данных", callback_data="debug:db"),
+            ],
+        ]
+    )
+
+
+@router.message(Command("debug"))
+async def debug_command(message: Message):
+    if not _is_admin(message.from_user.id):
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+    status = await collect_status()
+    await message.answer(format_status_text(status), parse_mode="HTML", reply_markup=_debug_menu())
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("debug:"))
+async def handle_debug_callback(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ только для администратора", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+
+    if action == "status":
+        status = await collect_status()
+        await callback.message.edit_text(
+            format_status_text(status), parse_mode="HTML", reply_markup=_debug_menu()
+        )
+        await callback.answer("Обновлено")
+    elif action == "logs":
+        await callback.answer("Загружаю логи…")
+        lines = read_log_tail(120)
+        if not lines:
+            await callback.message.answer("📄 Лог пуст или файл bot.log не найден.")
+            return
+        for chunk in format_logs_chunks(lines):
+            await callback.message.answer(chunk, parse_mode="HTML")
+    elif action == "db":
+        await callback.answer("Загружаю данные…")
+        snapshot = await collect_db_snapshot()
+        for chunk in split_message(format_db_text(snapshot)):
+            await callback.message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
+    elif action == "rss":
+        await callback.answer("Проверяю RSS-источники…")
+        results = await check_rss_sources()
+        for chunk in split_message(format_rss_text(results)):
+            await callback.message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
+    else:
+        await callback.answer("Неизвестное действие")
 
 
 @router.message()

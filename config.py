@@ -33,3 +33,17 @@ DB_BUSY_TIMEOUT_MS = int(os.getenv("DB_BUSY_TIMEOUT_MS", "5000"))
 
 # Интервал автообновления (в секундах)
 AUTO_UPDATE_INTERVAL = 6 * 60 * 60  # Каждые 6 часов
+
+
+def _parse_admin_ids(raw: str) -> set[str]:
+    return {part.strip() for part in raw.replace(",", " ").split() if part.strip()}
+
+
+# Telegram ID администраторов (через запятую или пробел), которым доступна /debug
+ADMIN_IDS = _parse_admin_ids(os.getenv("ADMIN_IDS", "942801454"))
+
+# Панель отладки (локальный веб-сервер)
+DEBUG_PANEL_ENABLED = os.getenv("DEBUG_PANEL_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+DEBUG_PANEL_HOST = os.getenv("DEBUG_PANEL_HOST", "127.0.0.1")
+DEBUG_PANEL_PORT = int(os.getenv("DEBUG_PANEL_PORT", "8080"))
+DEBUG_PANEL_TOKEN = os.getenv("DEBUG_PANEL_TOKEN", "").strip()

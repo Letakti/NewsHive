@@ -9,6 +9,7 @@ from logger import logger  # Логирование
 from parser import send_auto_news
 from startup_lock import StartupLock
 from storage.db import init_db
+from debug_panel import start_debug_web_panel
 
 async def auto_update_news():
     while True:
@@ -29,6 +30,7 @@ async def main():
         return
 
     bot = None
+    debug_panel_runner = None
     try:
         await init_db()
 
@@ -53,6 +55,10 @@ async def main():
         logger.info("🔹 Disabling webhook before polling to avoid mixed mode.")
         await bot.delete_webhook(drop_pending_updates=True)
 
+        debug_panel_runner = await start_debug_web_panel(
+            lock_path=LOCK_PATH, bot_username=BOT_USERNAME
+        )
+
         asyncio.create_task(send_auto_news(bot))
 
         logger.info("🔹 Бот запущен.")
@@ -60,6 +66,8 @@ async def main():
     except Exception as e:
         logger.error(f"❌ Ошибка в работе бота: {e}", exc_info=True)
     finally:
+        if debug_panel_runner is not None:
+            await debug_panel_runner.cleanup()
         if bot is not None:
             await bot.session.close()
         lock.release()

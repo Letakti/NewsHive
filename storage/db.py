@@ -135,6 +135,24 @@ async def get_user_sources_for_user(user_id: str) -> dict[str, str]:
     return {name: url for name, url in rows}
 
 
+async def get_all_user_sources() -> list[dict]:
+    query = "SELECT user_id, source_name, source_url, created_at FROM user_sources ORDER BY user_id, created_at"
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return []
+    return [
+        {"user_id": user_id, "source_name": name, "source_url": url, "created_at": created_at}
+        for user_id, name, url, created_at in rows
+    ]
+
+
 async def add_user_source(user_id: str, source_name: str, source_url: str) -> bool:
     try:
         rowcount = await _execute_write(
@@ -194,6 +212,33 @@ async def get_preferences(user_id: str) -> dict | None:
         "max_items_per_push": max_items_per_push,
         "only_top_news": bool(only_top_news),
         "quiet_hours": {"start": quiet_start, "end": quiet_end},
+    }
+
+
+async def load_user_preferences() -> dict[str, dict]:
+    query = """
+            SELECT user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end
+            FROM user_preferences
+            """
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return {}
+
+    return {
+        user_id: {
+            "delivery_mode": delivery_mode,
+            "max_items_per_push": max_items_per_push,
+            "only_top_news": bool(only_top_news),
+            "quiet_hours": {"start": quiet_start, "end": quiet_end},
+        }
+        for user_id, delivery_mode, max_items_per_push, only_top_news, quiet_start, quiet_end in rows
     }
 
 

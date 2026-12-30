@@ -1,0 +1,559 @@
+"""Панель отладки NewsHive: локальный веб-интерфейс и данные для Telegram-команды /debug."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import os
+import platform
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+
+import aiohttp
+import feedparser
+from aiohttp import web
+
+from config import (
+    DEBUG_PANEL_ENABLED,
+    DEBUG_PANEL_HOST,
+    DEBUG_PANEL_PORT,
+    DEBUG_PANEL_TOKEN,
+    NEWS_SOURCES,
+)
+from logger import logger
+import storage.db as db
+
+LOG_FILE = "bot.log"
+_STARTED_AT = time.time()
+_RUNTIME: dict[str, str | None] = {"lock_path": None, "bot_username": None}
+
+
+def configure_debug_panel(*, lock_path: str | None = None, bot_username: str | None = None) -> None:
+    if lock_path is not None:
+        _RUNTIME["lock_path"] = lock_path
+    if bot_username is not None:
+        _RUNTIME["bot_username"] = bot_username
+
+
+# ---------------------------------------------------------------------------
+# Сбор данных
+# ---------------------------------------------------------------------------
+
+
+def read_log_tail(lines: int = 200) -> list[str]:
+    if not os.path.exists(LOG_FILE):
+        return []
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            return [line.rstrip("\n") for line in deque(f, maxlen=max(1, lines))]
+    except OSError as exc:
+        return [f"Не удалось прочитать {LOG_FILE}: {exc}"]
+
+
+def _file_size(path: str) -> int | None:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def _format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}ч {minutes}м {secs}с"
+
+
+def _news_sessions_count() -> int:
+    try:
+        from handlers import news_sessions
+
+        return len(news_sessions)
+    except Exception:
+        return 0
+
+
+async def collect_status() -> dict:
+    user_sources = await db.get_all_user_sources()
+    preferences = await db.load_user_preferences()
+    groups = await db.get_bot_group_ids()
+    db_path = db.DB_PATH
+    return {
+        "started_at": datetime.fromtimestamp(_STARTED_AT, tz=timezone.utc).isoformat(timespec="seconds"),
+        "uptime_seconds": int(time.time() - _STARTED_AT),
+        "uptime_human": _format_uptime(time.time() - _STARTED_AT),
+        "bot_username": _RUNTIME.get("bot_username"),
+        "lock_path": _RUNTIME.get("lock_path"),
+        "db_path": db_path,
+        "db_size_bytes": _file_size(db_path),
+        "log_file": os.path.abspath(LOG_FILE),
+        "log_size_bytes": _file_size(LOG_FILE),
+        "user_sources_count": len(user_sources),
+        "user_preferences_count": len(preferences),
+        "bot_groups_count": len(groups),
+        "news_sessions_count": _news_sessions_count(),
+        "python_version": platform.python_version(),
+        "platform": sys.platform,
+    }
+
+
+async def collect_db_snapshot() -> dict:
+    return {
+        "user_sources": await db.get_all_user_sources(),
+        "user_preferences": await db.load_user_preferences(),
+        "bot_groups": await db.get_bot_group_ids(),
+    }
+
+
+async def _probe_feed(
+    session: aiohttp.ClientSession,
+    name: str,
+    url: str,
+    group: str,
+    owner: str | None = None,
+    timeout: float = 10.0,
+) -> dict:
+    started = time.perf_counter()
+    result: dict = {
+        "name": name,
+        "url": url,
+        "group": group,
+        "owner": owner,
+        "ok": False,
+        "http_status": None,
+        "items": 0,
+        "latency_ms": None,
+        "error": None,
+        "first_title": None,
+    }
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+            result["http_status"] = response.status
+            content = await response.text(errors="replace")
+        if response.status >= 400:
+            result["error"] = f"HTTP {response.status}"
+        else:
+            feed = feedparser.parse(content)
+            entries = feed.get("entries") or []
+            if entries:
+                result["ok"] = True
+                result["items"] = len(entries)
+                result["first_title"] = entries[0].get("title")
+            elif feed.get("bozo"):
+                result["error"] = str(feed.get("bozo_exception") or "ошибка парсинга RSS")
+            else:
+                result["ok"] = True
+                result["items"] = 0
+    except Exception as exc:
+        result["error"] = str(exc) or type(exc).__name__
+    result["latency_ms"] = int((time.perf_counter() - started) * 1000)
+    return result
+
+
+async def check_rss_sources() -> list[dict]:
+    tasks_meta: list[tuple[str, str, str, str | None]] = [
+        (name, url, "standard", None) for name, url in NEWS_SOURCES.items()
+    ]
+    for row in await db.get_all_user_sources():
+        name = f"{row['source_name']} ({row['user_id']})"
+        tasks_meta.append((name, row["source_url"], "custom", row["user_id"]))
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; NewsHiveDebugPanel/1.0)"}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        results = await asyncio.gather(
+            *(_probe_feed(session, name, url, group, owner) for name, url, group, owner in tasks_meta)
+        )
+    return list(results)
+
+
+# ---------------------------------------------------------------------------
+# Форматирование для Telegram (HTML)
+# ---------------------------------------------------------------------------
+
+
+def _esc(value: object) -> str:
+    return html.escape("" if value is None else str(value))
+
+
+def format_status_text(status: dict) -> str:
+    db_size = status.get("db_size_bytes")
+    db_size_text = f"{db_size} Б" if db_size is not None else "файла нет"
+    log_size = status.get("log_size_bytes")
+    log_size_text = f"{log_size} Б" if log_size is not None else "файла нет"
+    username = status.get("bot_username")
+    username_text = f"@{_esc(username)}" if username else "—"
+    lock_path = _esc(status.get("lock_path") or "—")
+
+    return "\n".join(
+        [
+            "🛠 <b>Статус NewsHive</b>",
+            f"Бот: {username_text}",
+            f"Uptime: {_esc(status['uptime_human'])} (с {_esc(status['started_at'])})",
+            f"Python: {_esc(status['python_version'])} ({_esc(status['platform'])})",
+            f"БД: <code>{_esc(status['db_path'])}</code> ({db_size_text})",
+            f"Записей: источники {status['user_sources_count']}, настройки {status['user_preferences_count']}, группы {status['bot_groups_count']}",
+            f"Активных сессий новостей: {status['news_sessions_count']}",
+            f"Лог: <code>{_esc(status['log_file'])}</code> ({log_size_text})",
+            f"Lock: <code>{lock_path}</code>",
+        ]
+    )
+
+
+def format_logs_chunks(lines: list[str], limit: int = 3500) -> list[str]:
+    """Экранирует строки лога и разбивает их на HTML-блоки <pre> в пределах лимита Telegram."""
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        safe = html.escape(line)
+        if len(safe) > limit - 100:
+            safe = safe[: limit - 101] + "…"
+        candidate = f"{current}\n{safe}" if current else safe
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = safe
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return [f"<pre>{chunk}</pre>" for chunk in chunks]
+
+
+def format_db_text(snapshot: dict) -> str:
+    lines = ["🗄 <b>База данных</b>"]
+
+    sources = snapshot.get("user_sources") or []
+    lines.append(f"\n<b>Пользовательские источники ({len(sources)}):</b>")
+    if sources:
+        for row in sources:
+            lines.append(
+                f"• [{_esc(row['user_id'])}] {_esc(row['source_name'])} — {_esc(row['source_url'])}"
+            )
+    else:
+        lines.append("— пусто")
+
+    prefs = snapshot.get("user_preferences") or {}
+    lines.append(f"\n<b>Настройки ленты ({len(prefs)}):</b>")
+    if prefs:
+        for user_id, item in prefs.items():
+            quiet = item.get("quiet_hours") or {}
+            lines.append(
+                f"• {_esc(user_id)}: режим={_esc(item['delivery_mode'])}, "
+                f"макс={_esc(item['max_items_per_push'])}, "
+                f"только топ={'да' if item['only_top_news'] else 'нет'}, "
+                f"тихие часы={_esc(quiet.get('start'))}:00–{_esc(quiet.get('end'))}:00"
+            )
+    else:
+        lines.append("— пусто")
+
+    groups = snapshot.get("bot_groups") or []
+    lines.append(f"\n<b>Группы бота ({len(groups)}):</b>")
+    lines.append(", ".join(_esc(g) for g in groups) if groups else "— пусто")
+
+    return "\n".join(lines)
+
+
+def format_rss_text(results: list[dict]) -> str:
+    if not results:
+        return "📡 Источников для проверки нет."
+    lines = [f"📡 <b>Проверка RSS ({len(results)}):</b>"]
+    for item in results:
+        icon = "✅" if item["ok"] else "❌"
+        group = "свой" if item["group"] == "custom" else "станд."
+        details = f"{item['items']} нов., {item['latency_ms']} мс"
+        if not item["ok"] and item.get("error"):
+            details += f", ошибка: {item['error']}"
+        lines.append(f"{icon} {_esc(item['name'])} [{group}] — {_esc(details)}")
+        lines.append(f"   {_esc(item['url'])}")
+    return "\n".join(lines)
+
+
+def split_message(text: str, limit: int = 3800) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        if len(line) > limit:
+            line = line[: limit - 1] + "…"
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks or [text[:limit]]
+
+
+# ---------------------------------------------------------------------------
+# Веб-панель (aiohttp)
+# ---------------------------------------------------------------------------
+
+
+@web.middleware
+async def _auth_middleware(request: web.Request, handler):
+    if DEBUG_PANEL_TOKEN:
+        supplied = request.query.get("token") or request.headers.get("X-Debug-Token")
+        if supplied != DEBUG_PANEL_TOKEN:
+            return web.json_response({"error": "unauthorized"}, status=401)
+    return await handler(request)
+
+
+async def _handle_index(request: web.Request) -> web.Response:
+    return web.Response(text=DEBUG_PAGE_HTML, content_type="text/html", charset="utf-8")
+
+
+async def _handle_api_status(request: web.Request) -> web.Response:
+    return web.json_response(await collect_status())
+
+
+async def _handle_api_logs(request: web.Request) -> web.Response:
+    try:
+        lines = int(request.query.get("lines", "200"))
+    except ValueError:
+        lines = 200
+    lines = max(1, min(lines, 2000))
+    return web.json_response({"lines": read_log_tail(lines)})
+
+
+async def _handle_api_db(request: web.Request) -> web.Response:
+    return web.json_response(await collect_db_snapshot())
+
+
+async def _handle_api_rss(request: web.Request) -> web.Response:
+    return web.json_response({"results": await check_rss_sources()})
+
+
+def create_debug_app() -> web.Application:
+    app = web.Application(middlewares=[_auth_middleware])
+    app.router.add_get("/", _handle_index)
+    app.router.add_get("/api/status", _handle_api_status)
+    app.router.add_get("/api/logs", _handle_api_logs)
+    app.router.add_get("/api/db", _handle_api_db)
+    app.router.add_get("/api/rss", _handle_api_rss)
+    return app
+
+
+async def start_debug_web_panel(*, lock_path: str | None = None, bot_username: str | None = None):
+    configure_debug_panel(lock_path=lock_path, bot_username=bot_username)
+    if not DEBUG_PANEL_ENABLED:
+        logger.info("Панель отладки отключена (DEBUG_PANEL_ENABLED=0).")
+        return None
+
+    runner = web.AppRunner(create_debug_app(), access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, DEBUG_PANEL_HOST, DEBUG_PANEL_PORT)
+    try:
+        await site.start()
+    except OSError as exc:
+        logger.error(
+            "Не удалось запустить панель отладки на %s:%s: %s",
+            DEBUG_PANEL_HOST,
+            DEBUG_PANEL_PORT,
+            exc,
+        )
+        await runner.cleanup()
+        return None
+
+    logger.info("Панель отладки: http://%s:%s", DEBUG_PANEL_HOST, DEBUG_PANEL_PORT)
+    if DEBUG_PANEL_TOKEN:
+        logger.info("Панель отладки защищена токеном (параметр ?token=...).")
+    return runner
+
+
+DEBUG_PAGE_HTML = """<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NewsHive — панель отладки</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #11161c; color: #dbe4ee; }
+  header { padding: 16px 24px; background: #0b1015; border-bottom: 1px solid #22303d; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 18px; }
+  .card { background: #172029; border: 1px solid #253545; border-radius: 10px; padding: 16px 18px; }
+  .card h2 { margin: 0 0 12px; font-size: 16px; color: #9fc4e6; }
+  button { background: #245a8d; color: #fff; border: 0; border-radius: 7px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  button:hover { background: #2f6ea8; }
+  button.secondary { background: #2b3a48; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .stat { background: #101820; border-radius: 7px; padding: 10px 12px; }
+  .stat .label { font-size: 12px; color: #8ba3b8; }
+  .stat .value { font-size: 15px; margin-top: 3px; word-break: break-all; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.45; background: #0c1218; border-radius: 7px; padding: 12px; max-height: 380px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #22303d; word-break: break-word; }
+  th { color: #8ba3b8; font-weight: 600; }
+  .ok { color: #5fd38d; } .bad { color: #f08a8a; }
+  .muted { color: #7f95a8; font-size: 12px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .error-box { color: #f08a8a; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛠 NewsHive — панель отладки</h1>
+  <span id="updated" class="muted"></span>
+</header>
+<div class="wrap">
+  <div class="card">
+    <h2>Статус</h2>
+    <div class="row"><button onclick="loadStatus()">Обновить статус</button></div>
+    <div id="status" class="grid"></div>
+  </div>
+
+  <div class="card">
+    <h2>Проверка RSS-источников</h2>
+    <div class="row">
+      <button id="rssBtn" onclick="checkRss()">📡 Проверить RSS</button>
+      <span class="muted">Стандартные и пользовательские источники, время ответа</span>
+    </div>
+    <div id="rssResult"></div>
+  </div>
+
+  <div class="card">
+    <h2>База данных</h2>
+    <div class="row"><button class="secondary" onclick="loadDb()">Показать таблицы</button></div>
+    <div id="dbResult"></div>
+  </div>
+
+  <div class="card">
+    <h2>Лог бота</h2>
+    <div class="row">
+      <button class="secondary" onclick="loadLogs()">Обновить лог</button>
+      <label class="muted">Строк:
+        <select id="logLines" onchange="loadLogs()">
+          <option>100</option><option selected>200</option><option>500</option>
+        </select>
+      </label>
+    </div>
+    <pre id="logs">Загрузка…</pre>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+function apiUrl(path) {
+  if (!TOKEN) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
+}
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function bytes(n) {
+  if (n == null) return '—';
+  if (n < 1024) return n + ' Б';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+  return (n / 1024 / 1024).toFixed(2) + ' МБ';
+}
+async function getJson(path) {
+  const res = await fetch(apiUrl(path), {cache: 'no-store'});
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+function showError(id, err) {
+  document.getElementById(id).innerHTML = '<div class="error-box">Ошибка: ' + esc(err.message || err) + '</div>';
+}
+async function loadStatus() {
+  try {
+    const s = await getJson('/api/status');
+    const items = [
+      ['Бот', s.bot_username ? '@' + s.bot_username : '—'],
+      ['Uptime', s.uptime_human],
+      ['Python', s.python_version + ' (' + s.platform + ')'],
+      ['БД', s.db_path + ' (' + bytes(s.db_size_bytes) + ')'],
+      ['Источники (свои)', s.user_sources_count],
+      ['Настройки ленты', s.user_preferences_count],
+      ['Группы бота', s.bot_groups_count],
+      ['Сессии новостей', s.news_sessions_count],
+      ['Лог', s.log_file + ' (' + bytes(s.log_size_bytes) + ')'],
+      ['Lock', s.lock_path || '—'],
+    ];
+    document.getElementById('status').innerHTML = items.map(([k, v]) =>
+      '<div class="stat"><div class="label">' + esc(k) + '</div><div class="value">' + esc(v) + '</div></div>'
+    ).join('');
+    document.getElementById('updated').textContent = 'обновлено ' + new Date().toLocaleTimeString();
+  } catch (e) { showError('status', e); }
+}
+async function checkRss() {
+  const btn = document.getElementById('rssBtn');
+  btn.disabled = true;
+  document.getElementById('rssResult').innerHTML = '<p class="muted">Проверяю источники…</p>';
+  try {
+    const data = await getJson('/api/rss');
+    if (!data.results.length) {
+      document.getElementById('rssResult').innerHTML = '<p class="muted">Источников нет.</p>';
+    } else {
+      const rows = data.results.map(r => {
+        const status = r.ok ? '<span class="ok">✅ OK</span>' : '<span class="bad">❌ Ошибка</span>';
+        const detail = r.ok
+          ? r.items + ' нов.'
+          : esc(r.error || 'неизвестная ошибка');
+        const title = r.first_title ? '<div class="muted">' + esc(r.first_title) + '</div>' : '';
+        return '<tr><td>' + status + '</td><td>' + esc(r.name) +
+          '<div class="muted">' + esc(r.url) + '</div>' + title + '</td><td>' + esc(r.group === 'custom' ? 'свой' : 'станд.') +
+          '</td><td>' + esc(r.http_status == null ? '—' : r.http_status) +
+          '</td><td>' + detail + '</td><td>' + esc(r.latency_ms) + ' мс</td></tr>';
+      }).join('');
+      document.getElementById('rssResult').innerHTML =
+        '<table><thead><tr><th>Статус</th><th>Источник</th><th>Тип</th><th>HTTP</th><th>Новости / ошибка</th><th>Время</th></tr></thead><tbody>' +
+        rows + '</tbody></table>';
+    }
+  } catch (e) { showError('rssResult', e); }
+  btn.disabled = false;
+}
+async function loadDb() {
+  try {
+    const d = await getJson('/api/db');
+    let htmlOut = '<h3>Пользовательские источники (' + d.user_sources.length + ')</h3>';
+    if (d.user_sources.length) {
+      htmlOut += '<table><thead><tr><th>user_id</th><th>Название</th><th>URL</th><th>Создан</th></tr></thead><tbody>' +
+        d.user_sources.map(r => '<tr><td>' + esc(r.user_id) + '</td><td>' + esc(r.source_name) +
+          '</td><td>' + esc(r.source_url) + '</td><td>' + esc(r.created_at) + '</td></tr>').join('') +
+        '</tbody></table>';
+    } else { htmlOut += '<p class="muted">пусто</p>'; }
+
+    const prefIds = Object.keys(d.user_preferences);
+    htmlOut += '<h3>Настройки ленты (' + prefIds.length + ')</h3>';
+    if (prefIds.length) {
+      htmlOut += '<table><thead><tr><th>user_id</th><th>Режим</th><th>Макс.</th><th>Только топ</th><th>Тихие часы</th></tr></thead><tbody>' +
+        prefIds.map(id => {
+          const p = d.user_preferences[id];
+          return '<tr><td>' + esc(id) + '</td><td>' + esc(p.delivery_mode) + '</td><td>' + esc(p.max_items_per_push) +
+            '</td><td>' + (p.only_top_news ? 'да' : 'нет') + '</td><td>' +
+            esc(String(p.quiet_hours.start).padStart(2, '0')) + ':00–' + esc(String(p.quiet_hours.end).padStart(2, '0')) + ':00</td></tr>';
+        }).join('') + '</tbody></table>';
+    } else { htmlOut += '<p class="muted">пусто</p>'; }
+
+    htmlOut += '<h3>Группы бота (' + d.bot_groups.length + ')</h3>';
+    htmlOut += d.bot_groups.length
+      ? '<table><thead><tr><th>chat_id</th></tr></thead><tbody>' +
+        d.bot_groups.map(g => '<tr><td>' + esc(g) + '</td></tr>').join('') + '</tbody></table>'
+      : '<p class="muted">пусто</p>';
+    document.getElementById('dbResult').innerHTML = htmlOut;
+  } catch (e) { showError('dbResult', e); }
+}
+async function loadLogs() {
+  try {
+    const lines = document.getElementById('logLines').value;
+    const data = await getJson('/api/logs?lines=' + encodeURIComponent(lines));
+    const el = document.getElementById('logs');
+    el.textContent = data.lines.length ? data.lines.join('\\n') : 'Лог пуст или файл не найден.';
+    el.scrollTop = el.scrollHeight;
+  } catch (e) {
+    document.getElementById('logs').textContent = 'Ошибка: ' + (e.message || e);
+  }
+}
+loadStatus();
+loadLogs();
+setInterval(loadStatus, 5000);
+</script>
+</body>
+</html>
+"""
