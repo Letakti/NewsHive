@@ -237,6 +237,8 @@ class ParserClusteringIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(
             parser_module, "get_sent_links", AsyncMock(return_value=set())
         ), patch.object(
+            parser_module, "remember_news_item", AsyncMock(return_value="tok123")
+        ), patch.object(
             parser_module, "mark_links_sent", AsyncMock()
         ) as mark_mock:
             total = await parser_module.deliver_follow_matches(bot)

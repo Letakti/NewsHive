@@ -1,6 +1,7 @@
 import asyncio
+import hashlib
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlparse
 
 import aiosqlite
@@ -51,6 +52,36 @@ SCHEMA_MIGRATIONS = (
                 word TEXT NOT NULL,
                 created_at TIMESTAMP NOT NULL,
                 PRIMARY KEY (user_id, word)
+            )
+            """,
+        ),
+    ),
+    (
+        4,
+        "saved_news",
+        (
+            """
+            CREATE TABLE IF NOT EXISTS news_cache (
+                token TEXT PRIMARY KEY,
+                title TEXT,
+                link TEXT,
+                source TEXT,
+                summary TEXT,
+                published TEXT,
+                created_at TIMESTAMP NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS saved_news (
+                user_id TEXT NOT NULL,
+                token TEXT NOT NULL,
+                link TEXT NOT NULL,
+                title TEXT,
+                source TEXT,
+                summary TEXT,
+                published TEXT,
+                saved_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (user_id, link)
             )
             """,
         ),
@@ -449,6 +480,149 @@ async def remove_user_mute(user_id: str, word: str) -> bool:
 
 async def get_user_mutes(user_id: str) -> list[str]:
     return await _get_keywords("user_mutes", user_id)
+
+
+NEWS_CACHE_TTL_DAYS = 30
+
+
+def news_token(link: str) -> str:
+    return hashlib.sha1(str(link or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _serialize_published(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+async def remember_news_item(item: dict) -> str:
+    """Кладёт новость в кэш для callback-кнопки «Сохранить» и возвращает короткий токен."""
+    link = str(item.get("link") or "").strip()
+    if not link:
+        return ""
+    token = news_token(link)
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=NEWS_CACHE_TTL_DAYS)).isoformat(timespec="seconds")
+    await _execute_write(
+        "DELETE FROM news_cache WHERE created_at < ?",
+        (cutoff,),
+    )
+    await _execute_write(
+        """
+        INSERT INTO news_cache (token, title, link, source, summary, published, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(token) DO UPDATE SET
+            title = excluded.title,
+            source = excluded.source,
+            summary = excluded.summary,
+            published = excluded.published,
+            created_at = excluded.created_at
+        """,
+        (
+            token,
+            item.get("title"),
+            link,
+            item.get("source"),
+            item.get("summary"),
+            _serialize_published(item.get("published")),
+            now.isoformat(timespec="seconds"),
+        ),
+    )
+    return token
+
+
+async def get_cached_news(token: str) -> dict | None:
+    query = (
+        "SELECT token, title, link, source, summary, published "
+        "FROM news_cache WHERE token = ?"
+    )
+    params = (str(token),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                row = await (await conn.execute(query, params)).fetchone()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return None
+    if not row:
+        return None
+    token, title, link, source, summary, published = row
+    return {
+        "token": token,
+        "title": title,
+        "link": link,
+        "source": source,
+        "summary": summary,
+        "published": published,
+    }
+
+
+async def add_saved_news(user_id: str, item: dict) -> bool:
+    link = str(item.get("link") or "").strip()
+    if not link:
+        return False
+    rowcount = await _execute_write(
+        """
+        INSERT INTO saved_news (
+            user_id, token, link, title, source, summary, published, saved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, link) DO NOTHING
+        """,
+        (
+            str(user_id),
+            news_token(link),
+            link,
+            item.get("title"),
+            item.get("source"),
+            item.get("summary"),
+            _serialize_published(item.get("published")),
+            _utc_now(),
+        ),
+    )
+    return rowcount > 0
+
+
+async def get_saved_news(user_id: str) -> list[dict]:
+    query = (
+        "SELECT token, title, link, source, summary, published, saved_at "
+        "FROM saved_news WHERE user_id = ? ORDER BY saved_at DESC, link"
+    )
+    params = (str(user_id),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query, params)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return []
+    return [
+        {
+            "token": token,
+            "title": title,
+            "link": link,
+            "source": source,
+            "summary": summary,
+            "published": published,
+            "saved_at": saved_at,
+        }
+        for token, title, link, source, summary, published, saved_at in rows
+    ]
+
+
+async def remove_saved_news(user_id: str, token: str) -> bool:
+    rowcount = await _execute_write(
+        "DELETE FROM saved_news WHERE user_id = ? AND token = ?",
+        (str(user_id), str(token)),
+    )
+    return rowcount > 0
 
 
 async def get_auto_delivery_chat_ids() -> list[str]:

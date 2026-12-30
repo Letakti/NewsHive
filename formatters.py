@@ -181,6 +181,70 @@ def format_follow_match(item: dict, word: str, related=None) -> str:
     return f"{header}\n\n{body}"[:MAX_MESSAGE_LEN]
 
 
+def _format_msk_datetime(value) -> str:
+    dt = to_msk(value)
+    return dt.strftime("%d.%m %H:%M") if dt else ""
+
+
+def format_saved_news_messages(
+    items: Iterable[dict], max_len: int = MAX_MESSAGE_LEN
+) -> list[tuple[str, list[dict]]]:
+    """Список сохранённых новостей: [(текст сообщения, элементы этого сообщения)].
+
+    Возвращает куски, чтобы обработчик мог прикрепить к каждому сообщению кнопки удаления.
+    """
+    valid_items = [
+        item
+        for item in (items or [])
+        if isinstance(item, dict) and (item.get("title") or item.get("link"))
+    ]
+    if not valid_items:
+        return []
+
+    header = "<b>💾 Сохранённые новости</b>"
+    continuation_header = "<b>💾 Сохранённые новости</b> (продолжение)"
+    chunks: list[tuple[str, list[dict]]] = []
+    current_items: list[dict] = []
+    current_text = header
+
+    for item in valid_items:
+        title_text = _one_line(item.get("title")) or "Без названия"
+        title_html = _escape_truncated(title_text, 250)
+        link = _safe_url(item.get("link"))
+        safe_link = html.escape(link, quote=True) if link else ""
+        if safe_link and len(safe_link) <= 800:
+            line = f'▪️ <a href="{safe_link}">{title_html}</a>'
+        else:
+            line = f"▪️ {title_html}"
+
+        meta_parts: list[str] = []
+        source = _one_line(item.get("source") or "")
+        if source:
+            meta_parts.append(_escape_truncated(source, 60))
+        saved_time = _format_msk_datetime(item.get("saved_at"))
+        if saved_time:
+            meta_parts.append(f"сохранено {saved_time}")
+        if meta_parts:
+            line += "\n   " + " · ".join(meta_parts)
+
+        if current_items:
+            candidate = current_text + "\n\n" + line
+            if len(candidate) > max_len:
+                chunks.append((current_text, current_items))
+                current_items = [item]
+                current_text = continuation_header + "\n\n" + line
+            else:
+                current_items.append(item)
+                current_text = candidate
+        else:
+            current_items = [item]
+            current_text = header + "\n\n" + line
+
+    if current_items:
+        chunks.append((current_text, current_items))
+    return chunks
+
+
 def _related_suffix(related, budget: int) -> str:
     if not related or budget <= 0:
         return ""

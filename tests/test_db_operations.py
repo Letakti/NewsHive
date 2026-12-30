@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -172,7 +173,7 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            self.assertEqual(versions, [1, 2, 3])
+            self.assertEqual(versions, [1, 2, 3, 4])
             self.assertIn("auto_delivery_enabled", columns)
             self.assertIn("auto_schedule", columns)
             self.assertIn("last_auto_slot", columns)
@@ -187,8 +188,49 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            self.assertIn("user_follows", tables)
-            self.assertIn("user_mutes", tables)
+            for table in ("user_follows", "user_mutes", "news_cache", "saved_news"):
+                self.assertIn(table, tables)
+
+    async def test_saved_news_lifecycle(self) -> None:
+        published = datetime(2026, 12, 30, 11, 35, tzinfo=timezone.utc)
+        item = {
+            "title": "Заголовок <b>",
+            "link": "https://example.com/news/1?a=1&b=2",
+            "source": "Lenta.ru",
+            "summary": "Описание",
+            "published": published,
+        }
+        token = await db.remember_news_item(item)
+        self.assertEqual(len(token), 16)
+        self.assertEqual(token, db.news_token(item["link"]))
+        self.assertEqual(await db.remember_news_item(dict(item, title="Новый заголовок")), token)
+        self.assertEqual(await db.remember_news_item({"title": "Без ссылки"}), "")
+
+        cached = await db.get_cached_news(token)
+        self.assertEqual(cached["title"], "Новый заголовок")
+        self.assertEqual(cached["source"], "Lenta.ru")
+        self.assertEqual(cached["published"], published.isoformat())
+        self.assertIsNone(await db.get_cached_news("nope"))
+
+        self.assertTrue(await db.add_saved_news("42", cached))
+        self.assertFalse(await db.add_saved_news("42", cached))
+        self.assertTrue(await db.add_saved_news("43", cached))
+        self.assertFalse(await db.add_saved_news("42", {"title": "Без ссылки"}))
+
+        saved = await db.get_saved_news("42")
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["token"], token)
+        self.assertEqual(saved[0]["title"], "Новый заголовок")
+        self.assertEqual(saved[0]["link"], item["link"])
+        self.assertEqual(saved[0]["source"], "Lenta.ru")
+        self.assertIsNotNone(saved[0]["saved_at"])
+        self.assertEqual(len(await db.get_saved_news("43")), 1)
+        self.assertEqual(await db.get_saved_news("44"), [])
+
+        self.assertTrue(await db.remove_saved_news("42", token))
+        self.assertFalse(await db.remove_saved_news("42", token))
+        self.assertEqual(await db.get_saved_news("42"), [])
+        self.assertEqual(len(await db.get_saved_news("43")), 1)
 
     async def test_follows_and_mutes_are_isolated_per_chat(self) -> None:
         self.assertEqual(await db.get_user_follows("1"), [])

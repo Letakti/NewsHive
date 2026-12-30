@@ -285,6 +285,62 @@ class GroupedFormatTests(unittest.TestCase):
         self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
         self.assertEqual(text.count("<a href="), text.count("</a>"))
 
+    def test_saved_news_messages_escape_and_show_meta(self) -> None:
+        item = _item(
+            1,
+            title="<b>Заголовок</b> & ещё",
+            link="https://example.com/news/1?a=1&b=2",
+            source="<Lenta>",
+            saved_at="2026-12-30T11:35:00+00:00",
+        )
+        chunks = formatters.format_saved_news_messages([item])
+
+        self.assertEqual(len(chunks), 1)
+        text, items = chunks[0]
+        self.assertEqual(items, [item])
+        self.assertTrue(text.startswith("<b>💾 Сохранённые новости</b>"))
+        self.assertIn("▪️ ", text)
+        self.assertNotIn("<b>Заголовок</b>", text)
+        self.assertIn("&lt;b&gt;Заголовок&lt;/b&gt; &amp; ещё", text)
+        self.assertIn("a=1&amp;b=2", text)
+        self.assertIn("&lt;Lenta&gt;", text)
+        self.assertIn("сохранено 30.12 14:35", text)
+
+    def test_saved_news_unsafe_link_kept_as_plain_text(self) -> None:
+        item = _item(
+            1,
+            title="Безопасный заголовок",
+            link="javascript:alert(1)",
+            saved_at=None,
+        )
+        text = formatters.format_saved_news_messages([item])[0][0]
+        self.assertIn("▪️ Безопасный заголовок", text)
+        self.assertNotIn("href=", text)
+
+    def test_saved_news_messages_split_long_list_within_limit(self) -> None:
+        items = []
+        for index in range(60):
+            item = _item(index, title="Длинный заголовок " * 5)
+            item["saved_at"] = "2026-12-30T11:35:00+00:00"
+            items.append(item)
+
+        chunks = formatters.format_saved_news_messages(items)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(len(chunk_items) for _, chunk_items in chunks), len(items))
+        for index, (text, chunk_items) in enumerate(chunks):
+            self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+            self.assertTrue(chunk_items)
+            if index == 0:
+                self.assertTrue(text.startswith("<b>💾 Сохранённые новости</b>"))
+            else:
+                self.assertIn("(продолжение)", text)
+            self.assertEqual(text.count("<a href="), text.count("</a>"))
+
+    def test_saved_news_empty_returns_empty_list(self) -> None:
+        self.assertEqual(formatters.format_saved_news_messages([]), [])
+        self.assertEqual(formatters.format_saved_news_messages([None, {}]), [])
+
     def test_follow_match_with_related_links(self) -> None:
         related = [_item(2, source="BBC", link="https://bbc.example/news/2")]
         text = formatters.format_follow_match(_item(1), "доллар", related=related)

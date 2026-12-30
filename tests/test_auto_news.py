@@ -76,6 +76,7 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
              patch.object(
                  parser_module, "get_mutes", AsyncMock(return_value=list(muted_words or []))
              ), \
+             patch.object(parser_module, "remember_news_item", AsyncMock(return_value="tok123")) as remember_mock, \
              patch.object(parser_module, "deliver_follow_matches", AsyncMock()) as follow_mock, \
              patch.object(parser_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
@@ -83,6 +84,7 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         self.last_auto_mock = auto_mock
         self.last_slot_mock = slot_mock
         self.last_follow_mock = follow_mock
+        self.last_remember_mock = remember_mock
         return mark_mock
 
     async def test_stream_mode_sends_each_item(self) -> None:
@@ -101,9 +103,13 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
             # Превью включено.
             self.assertFalse(call["link_preview_options"].is_disabled)
             image_buttons = call["reply_markup"].inline_keyboard[0]
-            self.assertEqual([button.text for button in image_buttons], ["Читать", "Скрыть"])
+            self.assertEqual(
+                [button.text for button in image_buttons], ["Читать", "Сохранить", "Скрыть"]
+            )
             self.assertEqual(image_buttons[0].url, item["link"])
-            self.assertEqual(image_buttons[1].callback_data, "hide:auto")
+            self.assertEqual(image_buttons[1].callback_data, "save:tok123")
+            self.assertEqual(image_buttons[2].callback_data, "hide:auto")
+        self.assertEqual(self.last_remember_mock.await_count, 2)
 
         self.assertEqual(
             [call.args for call in mark_mock.await_args_list],

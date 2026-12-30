@@ -18,6 +18,7 @@ from parser import (
     get_follows,
     get_mutes,
     get_preferences,
+    get_saved_news,
     get_user_sources,
     get_latest_news,
     get_random_news,
@@ -25,7 +26,9 @@ from parser import (
     normalize_keyword,
     remove_follow,
     remove_mute,
+    remove_saved_news,
     remove_user_source,
+    save_news_from_token,
     update_preferences,
 )
 from keyboards import (
@@ -33,6 +36,7 @@ from keyboards import (
     feed_settings_menu,
     main_menu,
     manage_sources_menu,
+    saved_news_keyboard,
     sources_menu,
     user_sources_menu,
 )
@@ -44,7 +48,11 @@ from storage.db import (
     remember_user,
     remove_bot_group,
 )
-from formatters import format_digest_messages, format_news_batch
+from formatters import (
+    format_digest_messages,
+    format_news_batch,
+    format_saved_news_messages,
+)
 from debug_panel import (
     check_auto_deliveries,
     check_rss_sources,
@@ -285,6 +293,28 @@ async def follows_command(message: Message):
     await _send_keyword_lists(message)
 
 
+async def _send_saved_news(message: Message, user_id: str) -> None:
+    items = await get_saved_news(user_id)
+    if not items:
+        await message.answer(
+            "💾 Сохранённых новостей пока нет.\n"
+            "Нажмите «Сохранить» под новостью в ленте, чтобы добавить её сюда."
+        )
+        return
+    for text, chunk in format_saved_news_messages(items):
+        await message.answer(
+            text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=saved_news_keyboard(chunk),
+        )
+
+
+@router.message(Command("saved"))
+async def saved_command(message: Message):
+    await _send_saved_news(message, str(message.from_user.id))
+
+
 @router.message(Command("sources"))
 async def handle_sources_command(message: Message):
     await message.answer("Управление источниками:", reply_markup=manage_sources_menu())
@@ -506,6 +536,46 @@ async def handle_news_pagination(callback: CallbackQuery):
 async def handle_hide_auto_news(callback: CallbackQuery):
     await callback.message.delete()
     await callback.answer("Скрыто")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("save:"))
+async def handle_save_news(callback: CallbackQuery):
+    token = callback.data.split(":", 1)[1]
+    status = await save_news_from_token(str(callback.from_user.id), token)
+    if status == "saved":
+        await callback.answer("Сохранено в /saved")
+    elif status == "duplicate":
+        await callback.answer("Уже сохранено")
+    else:
+        await callback.answer("Новость устарела, попробуйте открыть её заново")
+
+
+@router.callback_query(lambda c: c.data and c.data.startswith("saved:del:"))
+async def handle_saved_delete(callback: CallbackQuery):
+    token = callback.data.split(":", 2)[2]
+    user_id = str(callback.from_user.id)
+    removed = await remove_saved_news(user_id, token)
+    if not removed:
+        await callback.answer("Новость уже удалена")
+        return
+
+    items = await get_saved_news(user_id)
+    try:
+        if not items:
+            await callback.message.edit_text(
+                "💾 Сохранённых новостей пока нет.", reply_markup=None
+            )
+        else:
+            text, chunk = format_saved_news_messages(items)[0]
+            await callback.message.edit_text(
+                text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=saved_news_keyboard(chunk),
+            )
+    except Exception as exc:
+        logger.warning(f"Не удалось обновить список сохранённых новостей: {exc}")
+    await callback.answer("Удалено")
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("prefs:"))

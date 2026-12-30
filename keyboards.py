@@ -16,13 +16,32 @@ def main_menu():
     ], resize_keyboard=True)
 
 
-def stream_news_keyboard(link: str) -> InlineKeyboardMarkup:
-    """Кнопки для сообщения в режиме потока: «Читать» и «Скрыть»."""
+def stream_news_keyboard(link: str, save_token: str | None = None) -> InlineKeyboardMarkup:
+    """Кнопки для сообщения в режиме потока: «Читать», «Сохранить» и «Скрыть»."""
     buttons = []
     if link:
         buttons.append(InlineKeyboardButton(text="Читать", url=link))
+    if save_token:
+        buttons.append(
+            InlineKeyboardButton(text="Сохранить", callback_data=f"save:{save_token}")
+        )
     buttons.append(InlineKeyboardButton(text="Скрыть", callback_data="hide:auto"))
     return InlineKeyboardMarkup(inline_keyboard=[buttons])
+
+
+def saved_news_keyboard(items: list[dict]) -> InlineKeyboardMarkup | None:
+    """По кнопке удаления на каждую сохранённую новость."""
+    rows = []
+    for item in items or []:
+        token = item.get("token")
+        if not token:
+            continue
+        title = " ".join(str(item.get("title") or "Без названия").split())
+        label = f"Удалить: {title[:30]}" + ("…" if len(title) > 30 else "")
+        rows.append(
+            [InlineKeyboardButton(text=label, callback_data=f"saved:del:{token}")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 def feed_settings_menu(preferences: dict):

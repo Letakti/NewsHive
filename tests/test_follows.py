@@ -74,6 +74,8 @@ class DeliverFollowMatchesTestCase(unittest.IsolatedAsyncioTestCase):
             parser_module,
             "get_sent_links",
             AsyncMock(return_value=set(sent or [])),
+        ), patch.object(
+            parser_module, "remember_news_item", AsyncMock(return_value="tok123")
         ), patch.object(parser_module, "mark_links_sent", mark_mock):
             total = await parser_module.deliver_follow_matches(bot)
         return total, bot, mark_mock, auto_mock
@@ -114,9 +116,12 @@ class DeliverFollowMatchesTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Lenta.ru · 14:35", sent[1]["text"])
         self.assertFalse(sent[0]["link_preview_options"].is_disabled)
         buttons = sent[0]["reply_markup"].inline_keyboard[0]
-        self.assertEqual([button.text for button in buttons], ["Читать", "Скрыть"])
+        self.assertEqual(
+            [button.text for button in buttons], ["Читать", "Сохранить", "Скрыть"]
+        )
         self.assertEqual(buttons[0].url, items[0]["link"])
-        self.assertEqual(buttons[1].callback_data, "hide:auto")
+        self.assertEqual(buttons[1].callback_data, "save:tok123")
+        self.assertEqual(buttons[2].callback_data, "hide:auto")
 
         self.assertEqual(
             [call.args for call in mark_mock.await_args_list],
@@ -169,6 +174,8 @@ class DeliverFollowMatchesTestCase(unittest.IsolatedAsyncioTestCase):
             parser_module, "get_auto_news", AsyncMock(return_value=items)
         ), patch.object(
             parser_module, "get_sent_links", AsyncMock(return_value=set())
+        ), patch.object(
+            parser_module, "remember_news_item", AsyncMock(return_value="tok123")
         ), patch.object(
             parser_module, "mark_links_sent", AsyncMock()
         ) as mark_mock:

@@ -22,20 +22,25 @@ from formatters import (
 )
 from logger import logger
 from storage.db import (
+    add_saved_news as db_add_saved_news,
     add_user_follow as db_add_user_follow,
     add_user_mute as db_add_user_mute,
     add_user_source as db_add_user_source,
     get_auto_delivery_chat_ids,
+    get_cached_news as db_get_cached_news,
     get_preferences as db_get_preferences,
+    get_saved_news as db_get_saved_news,
     get_sent_links,
     get_user_follows as db_get_user_follows,
     get_user_mutes as db_get_user_mutes,
     get_user_sources_for_user,
     load_all_follows as db_load_all_follows,
     mark_links_sent,
+    remove_saved_news as db_remove_saved_news,
     remove_user_follow as db_remove_user_follow,
     remove_user_mute as db_remove_user_mute,
     remove_user_source as db_remove_user_source,
+    remember_news_item as db_remember_news_item,
     set_auto_slot as db_set_auto_slot,
     update_preferences as db_update_preferences,
 )
@@ -409,6 +414,27 @@ async def get_mutes(chat_id: str) -> list[str]:
     return await db_get_user_mutes(str(chat_id))
 
 
+async def remember_news_item(item: dict) -> str:
+    return await db_remember_news_item(item)
+
+
+async def save_news_from_token(user_id: str, token: str) -> str:
+    """Сохраняет новость из кэша кнопки: saved / duplicate / missing."""
+    item = await db_get_cached_news(str(token))
+    if not item:
+        return "missing"
+    saved = await db_add_saved_news(str(user_id), item)
+    return "saved" if saved else "duplicate"
+
+
+async def get_saved_news(user_id: str) -> list[dict]:
+    return await db_get_saved_news(str(user_id))
+
+
+async def remove_saved_news(user_id: str, token: str) -> bool:
+    return await db_remove_saved_news(str(user_id), str(token))
+
+
 def select_fresh_story_clusters(
     candidates: list[dict],
     sent_links: set[str],
@@ -484,12 +510,13 @@ async def deliver_follow_matches(bot: Bot, now: datetime | None = None) -> int:
                     continue
                 primary = visible[0]
                 related = visible[1:]
+                save_token = await remember_news_item(primary)
                 await bot.send_message(
                     chat_id=chat_id,
                     text=format_follow_match(primary, matched_word, related=related),
                     parse_mode="HTML",
                     link_preview_options=LinkPreviewOptions(is_disabled=False),
-                    reply_markup=stream_news_keyboard(primary["link"]),
+                    reply_markup=stream_news_keyboard(primary["link"], save_token=save_token),
                 )
                 await mark_links_sent(chat_id, links)
                 sent_links.update(links)
@@ -585,12 +612,15 @@ async def send_auto_news(bot: Bot):
                     else:
                         for cluster in fresh_clusters:
                             primary = cluster[0]
+                            save_token = await remember_news_item(primary)
                             await bot.send_message(
                                 chat_id=chat_id,
                                 text=format_stream_news(primary, related=cluster[1:]),
                                 parse_mode="HTML",
                                 link_preview_options=LinkPreviewOptions(is_disabled=False),
-                                reply_markup=stream_news_keyboard(primary["link"]),
+                                reply_markup=stream_news_keyboard(
+                                    primary["link"], save_token=save_token
+                                ),
                             )
                             await mark_links_sent(
                                 chat_id,

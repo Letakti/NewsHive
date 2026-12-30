@@ -378,6 +378,138 @@ class KeywordCommandsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/follow слово", message.answers[1][0])
 
 
+def _saved_item(token: str, title: str = "Сохранённая новость") -> dict:
+    return {
+        "token": token,
+        "title": title,
+        "link": f"https://example.com/{token}",
+        "source": "Lenta.ru",
+        "summary": "Описание",
+        "published": "2026-12-30T11:35:00+00:00",
+        "saved_at": "2026-12-30T12:00:00+00:00",
+    }
+
+
+class SavedNewsHandlersTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_save_button_callback_statuses(self) -> None:
+        cases = (
+            ("saved", "Сохранено в /saved"),
+            ("duplicate", "Уже сохранено"),
+            ("missing", "Новость устарела, попробуйте открыть её заново"),
+        )
+        for status, expected_answer in cases:
+            with self.subTest(status=status):
+                callback = FakeCallback(
+                    user_id=7, data="save:tok123", message=SimpleNamespace()
+                )
+                with patch.object(
+                    handlers, "save_news_from_token", AsyncMock(return_value=status)
+                ) as save_mock:
+                    await handlers.handle_save_news(callback)
+
+                save_mock.assert_awaited_once_with("7", "tok123")
+                callback.answer.assert_awaited_once_with(expected_answer)
+
+    async def test_saved_command_without_items(self) -> None:
+        message = FakeMessage(user_id=7, text="/saved")
+        with patch.object(handlers, "get_saved_news", AsyncMock(return_value=[])):
+            await handlers.saved_command(message)
+
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("Сохранённых новостей пока нет", message.answers[0][0])
+        self.assertNotIn("parse_mode", message.answers[0][1])
+
+    async def test_saved_command_lists_items_with_delete_buttons(self) -> None:
+        message = FakeMessage(user_id=7, text="/saved")
+        items = [
+            _saved_item("tok1", "Первая новость"),
+            _saved_item("tok2", "Вторая новость"),
+        ]
+        with patch.object(handlers, "get_saved_news", AsyncMock(return_value=items)) as get_mock:
+            await handlers.saved_command(message)
+
+        get_mock.assert_awaited_once_with("7")
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("Сохранённые новости", text)
+        self.assertIn("Первая новость", text)
+        self.assertIn("Вторая новость", text)
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+        self.assertTrue(kwargs["disable_web_page_preview"])
+        keyboard = kwargs["reply_markup"]
+        buttons = [row[0] for row in keyboard.inline_keyboard]
+        self.assertEqual(
+            [button.callback_data for button in buttons],
+            ["saved:del:tok1", "saved:del:tok2"],
+        )
+        self.assertEqual(buttons[0].text, "Удалить: Первая новость")
+
+    async def test_saved_delete_updates_message(self) -> None:
+        callback = FakeCallback(
+            user_id=7,
+            data="saved:del:tok1",
+            message=SimpleNamespace(edit_text=AsyncMock()),
+        )
+        remaining = [_saved_item("tok2", "Вторая новость")]
+        with patch.object(
+            handlers, "remove_saved_news", AsyncMock(return_value=True)
+        ) as remove_mock, patch.object(
+            handlers, "get_saved_news", AsyncMock(return_value=remaining)
+        ):
+            await handlers.handle_saved_delete(callback)
+
+        remove_mock.assert_awaited_once_with("7", "tok1")
+        edit_kwargs = callback.message.edit_text.await_args.kwargs
+        self.assertIn("Вторая новость", callback.message.edit_text.await_args.args[0])
+        self.assertEqual(edit_kwargs["parse_mode"], "HTML")
+        keyboard = edit_kwargs["reply_markup"]
+        self.assertEqual(
+            keyboard.inline_keyboard[0][0].callback_data, "saved:del:tok2"
+        )
+        callback.answer.assert_awaited_once_with("Удалено")
+
+    async def test_saved_delete_last_item_shows_empty_state(self) -> None:
+        callback = FakeCallback(
+            user_id=7,
+            data="saved:del:tok1",
+            message=SimpleNamespace(edit_text=AsyncMock()),
+        )
+        with patch.object(
+            handlers, "remove_saved_news", AsyncMock(return_value=True)
+        ), patch.object(handlers, "get_saved_news", AsyncMock(return_value=[])):
+            await handlers.handle_saved_delete(callback)
+
+        callback.message.edit_text.assert_awaited_once_with(
+            "💾 Сохранённых новостей пока нет.", reply_markup=None
+        )
+        callback.answer.assert_awaited_once_with("Удалено")
+
+    async def test_saved_delete_missing_item(self) -> None:
+        callback = FakeCallback(
+            user_id=7,
+            data="saved:del:tok1",
+            message=SimpleNamespace(edit_text=AsyncMock()),
+        )
+        with patch.object(handlers, "remove_saved_news", AsyncMock(return_value=False)):
+            await handlers.handle_saved_delete(callback)
+
+        callback.message.edit_text.assert_not_awaited()
+        callback.answer.assert_awaited_once_with("Новость уже удалена")
+
+    async def test_stream_keyboard_has_save_button_only_with_token(self) -> None:
+        from keyboards import stream_news_keyboard
+
+        without_token = stream_news_keyboard("https://example.com/1")
+        self.assertEqual(
+            [button.text for button in without_token.inline_keyboard[0]],
+            ["Читать", "Скрыть"],
+        )
+        with_token = stream_news_keyboard("https://example.com/1", save_token="abc")
+        buttons = with_token.inline_keyboard[0]
+        self.assertEqual([button.text for button in buttons], ["Читать", "Сохранить", "Скрыть"])
+        self.assertEqual(buttons[1].callback_data, "save:abc")
+
+
 class FakeCallback:
     def __init__(self, user_id: int, data: str, message: FakeMessage) -> None:
         self.from_user = SimpleNamespace(id=user_id)
