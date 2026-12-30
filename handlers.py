@@ -32,9 +32,11 @@ from logger import logger  # Импортируем логер
 from storage.db import add_bot_group, get_user_sources_for_user, remove_bot_group
 from formatters import format_digest_messages, format_news_batch
 from debug_panel import (
+    check_auto_deliveries,
     check_rss_sources,
     collect_db_snapshot,
     collect_status,
+    format_auto_text,
     format_db_text,
     format_logs_chunks,
     format_rss_text,
@@ -383,6 +385,9 @@ def _debug_menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📡 Проверить RSS", callback_data="debug:rss"),
                 InlineKeyboardButton(text="🗄 База данных", callback_data="debug:db"),
             ],
+            [
+                InlineKeyboardButton(text="📬 Авторассылка", callback_data="debug:auto"),
+            ],
         ]
     )
 
@@ -427,6 +432,11 @@ async def handle_debug_callback(callback: CallbackQuery):
         await callback.answer("Проверяю RSS-источники…")
         results = await check_rss_sources()
         for chunk in split_message(format_rss_text(results)):
+            await callback.message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
+    elif action == "auto":
+        await callback.answer("Проверяю авторассылки…")
+        report = await check_auto_deliveries()
+        for chunk in split_message(format_auto_text(report)):
             await callback.message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
     else:
         await callback.answer("Неизвестное действие")

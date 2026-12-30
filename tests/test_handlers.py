@@ -181,6 +181,13 @@ class DebugHandlersTestCase(unittest.IsolatedAsyncioTestCase):
         text, kwargs = message.answers[0]
         self.assertIn("Статус NewsHive", text)
         self.assertIn("reply_markup", kwargs)
+        callbacks = [
+            button.callback_data
+            for row in kwargs["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertIn("debug:auto", callbacks)
+        self.assertIn("debug:rss", callbacks)
 
     async def test_debug_command_denied_for_non_admin(self) -> None:
         message = FakeMessage(user_id=43, text="/debug")
@@ -230,6 +237,46 @@ class DebugHandlersTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(message.answers), 1)
         self.assertIn("Проверка RSS", message.answers[0][0])
         self.assertIn("Feed", message.answers[0][0])
+
+    async def test_debug_callback_auto_sends_report(self) -> None:
+        message = FakeMessage(user_id=42)
+        callback = FakeCallback(user_id=42, data="debug:auto", message=message)
+        report = {
+            "now_msk": "12:00 30.12.2026",
+            "groups_count": 1,
+            "groups": [
+                {
+                    "chat_id": "-1001",
+                    "delivery_mode": "stream",
+                    "max_items_per_push": 3,
+                    "only_top_news": True,
+                    "quiet_hours": {"start": 23, "end": 7},
+                    "quiet_now": False,
+                    "sent_links_count": 0,
+                    "last_sent_msk": None,
+                    "action": "ready",
+                    "candidates_count": 3,
+                    "already_sent_count": 0,
+                    "fresh_count": 3,
+                    "would_send_messages": 3,
+                    "sample_titles": ["Новость 1"],
+                    "error": None,
+                }
+            ],
+        }
+
+        with patch.object(handlers, "ADMIN_IDS", {"42"}), \
+             patch.object(handlers, "check_auto_deliveries", AsyncMock(return_value=report)):
+            await handlers.handle_debug_callback(callback)
+
+        callback.answer.assert_awaited_once_with("Проверяю авторассылки…")
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        self.assertIn("Проверка авторассылок", text)
+        self.assertIn("Чат -1001", text)
+        self.assertIn("Новость 1", text)
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+        self.assertTrue(kwargs["disable_web_page_preview"])
 
     async def test_debug_callback_denied_for_non_admin(self) -> None:
         message = FakeMessage(user_id=43)

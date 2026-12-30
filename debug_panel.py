@@ -22,6 +22,7 @@ from config import (
     DEBUG_PANEL_TOKEN,
     NEWS_SOURCES,
 )
+from formatters import format_digest_messages, to_msk
 from logger import logger
 import storage.db as db
 
@@ -152,6 +153,106 @@ async def _probe_feed(
     return result
 
 
+def _current_msk():
+    from formatters import now_msk
+
+    return now_msk()
+
+
+def _format_hour(value, default: int) -> str:
+    try:
+        return f"{int(value) % 24:02d}:00"
+    except (TypeError, ValueError):
+        return f"{default:02d}:00"
+
+
+async def check_auto_deliveries() -> dict:
+    """Сухой прогон авторассылки: группы, настройки, тихие часы и что уйдёт при следующем цикле."""
+    from parser import _is_quiet_time, get_general_news, get_preferences, get_top_news
+
+    current = _current_msk()
+    group_ids = await db.get_bot_group_ids()
+    candidate_cache: dict[tuple[bool, int], list[dict]] = {}
+    groups_report: list[dict] = []
+
+    for chat_id in group_ids:
+        preferences = await get_preferences(chat_id)
+        quiet = preferences["quiet_hours"]
+        limit = preferences["max_items_per_push"]
+        quiet_now = _is_quiet_time(quiet, now=current)
+        stats = await db.get_sent_news_stats(chat_id)
+        last_sent = to_msk(stats["last_sent_at"]) if stats["last_sent_at"] else None
+
+        entry = {
+            "chat_id": chat_id,
+            "delivery_mode": preferences["delivery_mode"],
+            "max_items_per_push": limit,
+            "only_top_news": preferences["only_top_news"],
+            "quiet_hours": quiet,
+            "quiet_now": quiet_now,
+            "sent_links_count": stats["count"],
+            "last_sent_at": stats["last_sent_at"],
+            "last_sent_msk": last_sent.strftime("%d.%m %H:%M") if last_sent else None,
+            "action": "quiet" if quiet_now else "pending",
+            "candidates_count": None,
+            "already_sent_count": None,
+            "fresh_count": None,
+            "would_send_messages": 0,
+            "sample_titles": [],
+            "error": None,
+        }
+
+        if not quiet_now:
+            cache_key = (bool(preferences["only_top_news"]), int(limit))
+            try:
+                if cache_key not in candidate_cache:
+                    if preferences["only_top_news"]:
+                        candidate_cache[cache_key] = await get_top_news(
+                            "auto_broadcast", limit=limit * 2 + 5
+                        )
+                    else:
+                        candidate_cache[cache_key] = await get_general_news(limit=30)
+                candidates = candidate_cache.get(cache_key) or []
+                sent_links = await db.get_sent_links(chat_id)
+                fresh = [
+                    item for item in candidates if item.get("link") not in sent_links
+                ][:limit]
+
+                entry["candidates_count"] = len(candidates)
+                entry["already_sent_count"] = sum(
+                    1 for item in candidates if item.get("link") in sent_links
+                )
+                entry["fresh_count"] = len(fresh)
+                entry["sample_titles"] = [
+                    str(item.get("title") or "Без названия")[:200] for item in fresh[:3]
+                ]
+
+                if not candidates:
+                    entry["action"] = "empty"
+                elif not fresh:
+                    entry["action"] = "no_fresh"
+                else:
+                    entry["action"] = "ready"
+                    if preferences["delivery_mode"] == "digest":
+                        entry["would_send_messages"] = len(
+                            format_digest_messages(fresh, "🗞 Дайджест новостей")
+                        )
+                    else:
+                        entry["would_send_messages"] = len(fresh)
+            except Exception as exc:
+                entry["action"] = "error"
+                entry["error"] = (str(exc) or type(exc).__name__)[:300]
+
+        groups_report.append(entry)
+
+    return {
+        "checked_at": current.isoformat(timespec="seconds"),
+        "now_msk": current.strftime("%H:%M %d.%m.%Y"),
+        "groups_count": len(groups_report),
+        "groups": groups_report,
+    }
+
+
 async def check_rss_sources() -> list[dict]:
     tasks_meta: list[tuple[str, str, str, str | None]] = [
         (name, url, "standard", None) for name, url in NEWS_SOURCES.items()
@@ -254,6 +355,68 @@ def format_db_text(snapshot: dict) -> str:
     return "\n".join(lines)
 
 
+AUTO_ACTION_LABELS = {
+    "ready": "✅ готова к отправке",
+    "quiet": "⏸ тихие часы — пропуск",
+    "no_fresh": "🔁 новых новостей нет",
+    "empty": "⚠️ источники не вернули новостей",
+    "error": "❌ ошибка проверки",
+    "pending": "… проверка не выполнена",
+}
+
+
+def format_auto_text(report: dict) -> str:
+    groups = report.get("groups") or []
+    lines = [
+        "📬 <b>Проверка авторассылок</b>",
+        f"Сейчас: {_esc(report.get('now_msk') or '—')} МСК",
+        f"Групп в рассылке: {len(groups)}",
+        "Сухой прогон: сообщения не отправляются.",
+    ]
+    if not groups:
+        lines.append("\nГрупп нет. Добавьте бота в группу — он появится в списке.")
+        return "\n".join(lines)
+
+    for group in groups:
+        quiet = group.get("quiet_hours") or {}
+        quiet_range = (
+            f"{_format_hour(quiet.get('start'), 23)}–{_format_hour(quiet.get('end'), 7)}"
+        )
+        mode = "дайджест" if group.get("delivery_mode") == "digest" else "поток"
+        top = "да" if group.get("only_top_news") else "нет"
+        action = group.get("action")
+        label = AUTO_ACTION_LABELS.get(action, str(action))
+
+        lines.append("")
+        lines.append(f"<b>Чат {_esc(group.get('chat_id'))}</b> — {_esc(label)}")
+        lines.append(
+            f"Режим: {mode}, макс. {_esc(group.get('max_items_per_push'))}, только топ: {top}"
+        )
+        quiet_state = "сейчас действуют" if group.get("quiet_now") else "сейчас не действуют"
+        lines.append(f"Тихие часы: {quiet_range} МСК ({quiet_state})")
+        sent_line = f"Отправлено ссылок: {group.get('sent_links_count', 0)}"
+        if group.get("last_sent_msk"):
+            sent_line += f", последняя: {_esc(group['last_sent_msk'])} МСК"
+        lines.append(sent_line)
+
+        if action == "error":
+            lines.append(f"Ошибка: {_esc(group.get('error') or 'неизвестная ошибка')}")
+        elif action in {"ready", "no_fresh", "empty"}:
+            lines.append(
+                f"Кандидатов: {group.get('candidates_count', 0)}, "
+                f"уже отправлено: {group.get('already_sent_count', 0)}, "
+                f"новых: {group.get('fresh_count', 0)}"
+            )
+            if action == "ready":
+                lines.append(
+                    f"Будет отправлено: {group.get('would_send_messages', 0)} сообщ. ({mode})"
+                )
+                for title in group.get("sample_titles") or []:
+                    lines.append(f"• {_esc(title)}")
+
+    return "\n".join(lines)
+
+
 def format_rss_text(results: list[dict]) -> str:
     if not results:
         return "📡 Источников для проверки нет."
@@ -327,6 +490,10 @@ async def _handle_api_rss(request: web.Request) -> web.Response:
     return web.json_response({"results": await check_rss_sources()})
 
 
+async def _handle_api_auto(request: web.Request) -> web.Response:
+    return web.json_response(await check_auto_deliveries())
+
+
 def create_debug_app() -> web.Application:
     app = web.Application(middlewares=[_auth_middleware])
     app.router.add_get("/", _handle_index)
@@ -334,6 +501,7 @@ def create_debug_app() -> web.Application:
     app.router.add_get("/api/logs", _handle_api_logs)
     app.router.add_get("/api/db", _handle_api_db)
     app.router.add_get("/api/rss", _handle_api_rss)
+    app.router.add_get("/api/auto", _handle_api_auto)
     return app
 
 
@@ -409,6 +577,15 @@ DEBUG_PAGE_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>Проверка авторассылок</h2>
+    <div class="row">
+      <button id="autoBtn" onclick="checkAuto()">📬 Проверить авторассылки</button>
+      <span class="muted">Группы, настройки, тихие часы и что уйдёт при следующем цикле — без реальной отправки</span>
+    </div>
+    <div id="autoResult"><p class="muted">Нажмите кнопку для проверки.</p></div>
+  </div>
+
+  <div class="card">
     <h2>Проверка RSS-источников</h2>
     <div class="row">
       <button id="rssBtn" onclick="checkRss()">📡 Проверить RSS</button>
@@ -480,6 +657,61 @@ async function loadStatus() {
     ).join('');
     document.getElementById('updated').textContent = 'обновлено ' + new Date().toLocaleTimeString();
   } catch (e) { showError('status', e); }
+}
+async function checkAuto() {
+  const btn = document.getElementById('autoBtn');
+  btn.disabled = true;
+  document.getElementById('autoResult').innerHTML = '<p class="muted">Проверяю авторассылки…</p>';
+  try {
+    const data = await getJson('/api/auto');
+    const labels = {
+      ready: '✅ готова к отправке',
+      quiet: '⏸ тихие часы — пропуск',
+      no_fresh: '🔁 новых новостей нет',
+      empty: '⚠️ источники не вернули новостей',
+      error: '❌ ошибка проверки',
+      pending: '… проверка не выполнена'
+    };
+    let out = '<p class="muted">Проверено: ' + esc(data.now_msk) +
+      ' МСК. Это сухой прогон — сообщения не отправляются.</p>';
+    if (!data.groups.length) {
+      out += '<p class="muted">Групп в рассылке нет. Добавьте бота в группу — он появится в списке.</p>';
+    } else {
+      const rows = data.groups.map(g => {
+        const cls = g.action === 'ready' ? 'ok' : ((g.action === 'error' || g.action === 'empty') ? 'bad' : 'muted');
+        const status = '<span class="' + cls + '">' + esc(labels[g.action] || g.action) + '</span>';
+        const quiet = g.quiet_hours || {};
+        const quietRange = esc(String(quiet.start).padStart(2, '0')) + ':00–' +
+          esc(String(quiet.end).padStart(2, '0')) + ':00' + (g.quiet_now ? ' (сейчас)' : '');
+        const mode = g.delivery_mode === 'digest' ? 'дайджест' : 'поток';
+        let detail = '';
+        if (g.action === 'error') {
+          detail = '<div class="bad">' + esc(g.error || 'неизвестная ошибка') + '</div>';
+        } else if (g.action === 'ready') {
+          detail = 'новых: ' + esc(g.fresh_count) + ' из ' + esc(g.candidates_count) +
+            ', к отправке: ' + esc(g.would_send_messages) + ' сообщ.';
+          if (g.sample_titles && g.sample_titles.length) {
+            detail += '<div class="muted">' + g.sample_titles.map(t => esc(t)).join('<br>') + '</div>';
+          }
+        } else if (g.action === 'no_fresh') {
+          detail = 'кандидатов: ' + esc(g.candidates_count) + ', все уже отправлены (' + esc(g.already_sent_count) + ')';
+        } else if (g.action === 'empty') {
+          detail = 'источники не вернули новостей';
+        } else if (g.action === 'quiet') {
+          detail = 'рассылка пропускается до окончания тихих часов';
+        }
+        const sent = esc(g.sent_links_count) + (g.last_sent_msk ? ', последняя ' + esc(g.last_sent_msk) : '');
+        return '<tr><td><b>' + esc(g.chat_id) + '</b></td><td>' + status +
+          '<div class="muted">' + detail + '</div></td><td>' + esc(mode) +
+          ' · макс. ' + esc(g.max_items_per_push) + ' · топ: ' + (g.only_top_news ? 'да' : 'нет') +
+          '</td><td>' + quietRange + '</td><td>' + sent + '</td></tr>';
+      }).join('');
+      out += '<table><thead><tr><th>Чат</th><th>Статус и детали</th><th>Режим</th><th>Тихие часы (МСК)</th><th>Отправлено ссылок</th></tr></thead><tbody>' +
+        rows + '</tbody></table>';
+    }
+    document.getElementById('autoResult').innerHTML = out;
+  } catch (e) { showError('autoResult', e); }
+  btn.disabled = false;
 }
 async function checkRss() {
   const btn = document.getElementById('rssBtn');

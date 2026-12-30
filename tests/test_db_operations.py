@@ -126,6 +126,18 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.get_sent_links("-1002"), {"https://example.com/1"})
         self.assertEqual(await db.get_sent_links("-1003"), set())
 
+    async def test_sent_news_stats(self) -> None:
+        self.assertEqual(
+            await db.get_sent_news_stats("-1001"),
+            {"count": 0, "last_sent_at": None},
+        )
+
+        await db.mark_links_sent("-1001", ["https://example.com/1", "https://example.com/2"])
+        stats = await db.get_sent_news_stats("-1001")
+        self.assertEqual(stats["count"], 2)
+        self.assertIsNotNone(stats["last_sent_at"])
+        self.assertEqual((await db.get_sent_news_stats("-1002"))["count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

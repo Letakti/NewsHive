@@ -1,13 +1,30 @@
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
 import debug_panel
+import parser as parser_module
 import storage.db as db
 from config import NEWS_SOURCES
+from formatters import MSK_TZ
+
+
+def _msk(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, 30, hour, minute, tzinfo=MSK_TZ)
+
+
+def _news(index: int, title: str | None = None) -> dict:
+    return {
+        "title": title or f"Новость {index}",
+        "link": f"https://example.com/{index}",
+        "source": "Lenta.ru",
+        "summary": f"Описание {index}",
+        "published": datetime(2026, 12, 30, 9, 0, tzinfo=MSK_TZ),
+    }
 
 
 class DebugWebPanelTestCase(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +50,7 @@ class DebugWebPanelTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         body = await response.text()
         self.assertIn("NewsHive", body)
+        self.assertIn("Проверить авторассылки", body)
 
     async def test_api_status(self) -> None:
         response = await self.client.get("/api/status")
@@ -85,6 +103,14 @@ class DebugWebPanelTestCase(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         self.assertEqual(payload["results"], sample)
 
+    async def test_api_auto_uses_checker(self) -> None:
+        sample = {"now_msk": "12:00 30.12.2026", "groups_count": 0, "groups": []}
+        with patch.object(debug_panel, "check_auto_deliveries", AsyncMock(return_value=sample)):
+            response = await self.client.get("/api/auto")
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload, sample)
+
     async def test_token_auth(self) -> None:
         with patch.object(debug_panel, "DEBUG_PANEL_TOKEN", "secret"):
             unauthorized = await self.client.get("/api/status")
@@ -115,6 +141,131 @@ class RssCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(r["group"] == "standard" for r in results))
 
 
+class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self._db_path = str(Path(self._tmpdir.name) / "test.db")
+        patcher = patch.object(db, "DB_PATH", self._db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        await db.init_db()
+
+    async def test_ready_digest_report(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001",
+            delivery_mode="digest",
+            max_items_per_push=2,
+            only_top_news=True,
+            quiet_hours_start=23,
+            quiet_hours_end=7,
+        )
+        await db.mark_links_sent("-1001", ["https://example.com/1"])
+        candidates = [_news(1), _news(2), _news(3)]
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_top_news", AsyncMock(return_value=candidates)) as top_mock, \
+             patch.object(parser_module, "get_general_news", AsyncMock()) as general_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        self.assertEqual(report["groups_count"], 1)
+        self.assertEqual(report["now_msk"], "12:00 30.12.2026")
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "ready")
+        self.assertFalse(group["quiet_now"])
+        self.assertEqual(group["candidates_count"], 3)
+        self.assertEqual(group["already_sent_count"], 1)
+        self.assertEqual(group["fresh_count"], 2)
+        self.assertEqual(group["sent_links_count"], 1)
+        self.assertIsNotNone(group["last_sent_msk"])
+        self.assertEqual(group["would_send_messages"], 1)
+        self.assertEqual(group["sample_titles"], ["Новость 2", "Новость 3"])
+        top_mock.assert_awaited_once_with("auto_broadcast", limit=9)
+        general_mock.assert_not_awaited()
+
+    async def test_ready_stream_report_with_general_news(self) -> None:
+        await db.add_bot_group("-1002")
+        await db.update_preferences(
+            "-1002",
+            delivery_mode="stream",
+            max_items_per_push=2,
+            only_top_news=False,
+        )
+        candidates = [_news(1), _news(2), _news(3)]
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock, \
+             patch.object(parser_module, "get_general_news", AsyncMock(return_value=candidates)) as general_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "ready")
+        self.assertEqual(group["fresh_count"], 2)
+        self.assertEqual(group["would_send_messages"], 2)
+        self.assertEqual(group["sent_links_count"], 0)
+        self.assertIsNone(group["last_sent_msk"])
+        top_mock.assert_not_awaited()
+        general_mock.assert_awaited_once_with(limit=30)
+
+    async def test_quiet_hours_skip_rss_check(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001", only_top_news=True, quiet_hours_start=23, quiet_hours_end=7
+        )
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(23, 30)), \
+             patch.object(parser_module, "get_top_news", AsyncMock()) as top_mock, \
+             patch.object(parser_module, "get_general_news", AsyncMock()) as general_mock:
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "quiet")
+        self.assertTrue(group["quiet_now"])
+        self.assertIsNone(group["fresh_count"])
+        self.assertEqual(group["would_send_messages"], 0)
+        self.assertEqual(group["sample_titles"], [])
+        top_mock.assert_not_awaited()
+        general_mock.assert_not_awaited()
+
+    async def test_no_fresh_links_means_no_fresh(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences("-1001", only_top_news=True)
+        candidates = [_news(1), _news(2)]
+        await db.mark_links_sent("-1001", [item["link"] for item in candidates])
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_top_news", AsyncMock(return_value=candidates)):
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "no_fresh")
+        self.assertEqual(group["candidates_count"], 2)
+        self.assertEqual(group["already_sent_count"], 2)
+        self.assertEqual(group["fresh_count"], 0)
+        self.assertEqual(group["would_send_messages"], 0)
+
+    async def test_fetch_error_is_reported(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences("-1001", only_top_news=True)
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_top_news", AsyncMock(side_effect=RuntimeError("boom"))):
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "error")
+        self.assertEqual(group["error"], "boom")
+        self.assertEqual(group["would_send_messages"], 0)
+
+    async def test_no_groups_report(self) -> None:
+        report = await debug_panel.check_auto_deliveries()
+        self.assertEqual(report["groups_count"], 0)
+        self.assertEqual(report["groups"], [])
+        text = debug_panel.format_auto_text(report)
+        self.assertIn("Групп нет", text)
+
+
 class DebugFormattingTestCase(unittest.TestCase):
     def test_format_db_text_escapes_html(self) -> None:
         snapshot = {
@@ -133,6 +284,81 @@ class DebugFormattingTestCase(unittest.TestCase):
         self.assertNotIn("<script>", text)
         self.assertIn("&lt;script&gt;", text)
         self.assertIn("a=1&amp;b=2", text)
+
+    def test_format_auto_text_escapes_and_shows_details(self) -> None:
+        report = {
+            "now_msk": "12:00 30.12.2026",
+            "groups": [
+                {
+                    "chat_id": "-1001",
+                    "delivery_mode": "digest",
+                    "max_items_per_push": 2,
+                    "only_top_news": True,
+                    "quiet_hours": {"start": 23, "end": 7},
+                    "quiet_now": False,
+                    "sent_links_count": 5,
+                    "last_sent_msk": "10:00 30.12",
+                    "action": "ready",
+                    "candidates_count": 3,
+                    "already_sent_count": 1,
+                    "fresh_count": 2,
+                    "would_send_messages": 1,
+                    "sample_titles": ["<script>alert(1)</script>", "Новость & ещё"],
+                    "error": None,
+                },
+                {
+                    "chat_id": "-1002",
+                    "delivery_mode": "stream",
+                    "max_items_per_push": 3,
+                    "only_top_news": False,
+                    "quiet_hours": {"start": 23, "end": 7},
+                    "quiet_now": True,
+                    "sent_links_count": 0,
+                    "last_sent_msk": None,
+                    "action": "quiet",
+                    "candidates_count": None,
+                    "already_sent_count": None,
+                    "fresh_count": None,
+                    "would_send_messages": 0,
+                    "sample_titles": [],
+                    "error": None,
+                },
+                {
+                    "chat_id": "-1003",
+                    "delivery_mode": "stream",
+                    "max_items_per_push": 3,
+                    "only_top_news": True,
+                    "quiet_hours": {"start": 23, "end": 7},
+                    "quiet_now": False,
+                    "sent_links_count": 0,
+                    "last_sent_msk": None,
+                    "action": "error",
+                    "candidates_count": None,
+                    "already_sent_count": None,
+                    "fresh_count": None,
+                    "would_send_messages": 0,
+                    "sample_titles": [],
+                    "error": "<img onerror=alert(1)>",
+                },
+            ],
+        }
+        text = debug_panel.format_auto_text(report)
+
+        self.assertNotIn("<script>", text)
+        self.assertNotIn("<img", text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", text)
+        self.assertIn("&lt;img onerror=alert(1)&gt;", text)
+        self.assertIn("Новость &amp; ещё", text)
+        self.assertIn("Чат -1001", text)
+        self.assertIn("готова к отправке", text)
+        self.assertIn("Режим: дайджест, макс. 2, только топ: да", text)
+        self.assertIn("Тихие часы: 23:00–07:00 МСК (сейчас не действуют)", text)
+        self.assertIn("Отправлено ссылок: 5, последняя: 10:00 30.12 МСК", text)
+        self.assertIn("Будет отправлено: 1 сообщ. (дайджест)", text)
+        self.assertIn("Чат -1002", text)
+        self.assertIn("тихие часы — пропуск", text)
+        self.assertIn("сейчас действуют", text)
+        self.assertIn("Ошибка: &lt;img onerror=alert(1)&gt;", text)
 
     def test_format_logs_chunks_escape_and_limit(self) -> None:
         lines = ["<b>line</b> " + "x" * 5000]

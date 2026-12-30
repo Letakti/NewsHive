@@ -348,6 +348,24 @@ async def mark_links_sent(chat_id: str, links) -> None:
         raise exc
 
 
+async def get_sent_news_stats(chat_id: str) -> dict:
+    query = "SELECT COUNT(*), MAX(sent_at) FROM sent_news WHERE chat_id = ?"
+    params = (str(chat_id),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                row = await (await conn.execute(query, params)).fetchone()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return {"count": 0, "last_sent_at": None}
+    if not row:
+        return {"count": 0, "last_sent_at": None}
+    return {"count": int(row[0] or 0), "last_sent_at": row[1]}
+
+
 async def get_bot_group_ids() -> list[str]:
     query = "SELECT chat_id FROM bot_groups"
     try:
