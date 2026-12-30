@@ -47,7 +47,11 @@ async def main():
             types.BotCommand(command="news", description="Случайные новости"),
             types.BotCommand(command="saved", description="Сохранённые новости"),
             types.BotCommand(command="morning", description="Утренняя сводка"),
-            types.BotCommand(command="follows", description="Подписки на слова"),
+            types.BotCommand(command="follow", description="Следить за словом"),
+            types.BotCommand(command="unfollow", description="Убрать подписку на слово"),
+            types.BotCommand(command="mute", description="Скрыть слово из рассылки"),
+            types.BotCommand(command="unmute", description="Вернуть слово"),
+            types.BotCommand(command="follows", description="Подписки и стоп-слова"),
         ]
         me = await bot.get_me()
         if (me.username or "").lower() != BOT_USERNAME:

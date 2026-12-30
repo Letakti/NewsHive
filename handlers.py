@@ -63,6 +63,7 @@ from feed_discovery import FeedDiscoveryError, discover_and_validate_feed
 from safe_http import UnsafeUrlError
 from formatters import (
     format_digest_messages,
+    format_help_text,
     format_inline_news,
     format_morning_city_saved_text,
     format_morning_settings_text,
@@ -182,15 +183,9 @@ async def start(message: Message):
 
 @router.message(Command("help"))
 async def help(message: Message):
-    text = """
-    📜 Доступные команды:
-    /start - Запустить бота
-    /help - Помощь
-    /sources - Управление источниками
-    /news - Случайные новости
-    /top - Основные новости
-    """
-    await message.answer(text)
+    await message.answer(
+        format_help_text(), parse_mode="HTML", disable_web_page_preview=True
+    )
 
 def _chat_id(message: Message) -> str:
     chat = getattr(message, "chat", None)

@@ -52,6 +52,31 @@ class UserTrackingMiddlewareTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_help_command_lists_all_user_commands(self) -> None:
+        message = FakeMessage(text="/help")
+        await handlers.help(message)
+
+        self.assertEqual(len(message.answers), 1)
+        text, kwargs = message.answers[0]
+        for token in (
+            "/news",
+            "/top",
+            "/sources",
+            "/saved",
+            "/follow",
+            "/unfollow",
+            "/mute",
+            "/unmute",
+            "/follows",
+            "/morning",
+            "@newshiverubot",
+            "Настройки ленты",
+        ):
+            self.assertIn(token, text)
+        self.assertEqual(kwargs["parse_mode"], "HTML")
+        self.assertTrue(kwargs["disable_web_page_preview"])
+        self.assertEqual(text.count("<b>"), text.count("</b>"))
+
     async def test_top_command_sends_top_news(self) -> None:
         message = FakeMessage(text="/top")
         items = [
