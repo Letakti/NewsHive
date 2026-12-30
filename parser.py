@@ -12,15 +12,28 @@ from aiogram import Bot
 from aiogram.types import LinkPreviewOptions
 
 from config import AUTO_CHECK_INTERVAL, NEWS_CATEGORIES, NEWS_SOURCES
-from formatters import MSK_TZ, format_digest_messages, format_stream_news, now_msk
+from formatters import (
+    MSK_TZ,
+    format_digest_messages,
+    format_follow_match,
+    format_stream_news,
+    now_msk,
+)
 from logger import logger
 from storage.db import (
+    add_user_follow as db_add_user_follow,
+    add_user_mute as db_add_user_mute,
     add_user_source as db_add_user_source,
     get_auto_delivery_chat_ids,
     get_preferences as db_get_preferences,
     get_sent_links,
+    get_user_follows as db_get_user_follows,
+    get_user_mutes as db_get_user_mutes,
     get_user_sources_for_user,
+    load_all_follows as db_load_all_follows,
     mark_links_sent,
+    remove_user_follow as db_remove_user_follow,
+    remove_user_mute as db_remove_user_mute,
     remove_user_source as db_remove_user_source,
     set_auto_slot as db_set_auto_slot,
     update_preferences as db_update_preferences,
@@ -39,6 +52,8 @@ MORNING_START_HOUR = 7
 MORNING_END_HOUR = 12
 EVENING_START_HOUR = 18
 EVENING_END_HOUR = 23
+FOLLOW_MAX_MESSAGES_PER_CHECK = 5
+KEYWORD_MAX_LEN = 100
 
 DEFAULT_PREFERENCES = {
     "delivery_mode": "stream",
@@ -325,6 +340,112 @@ async def get_auto_news(
     return all_news[:limit]
 
 
+def normalize_keyword(value: str) -> str:
+    """Ключевое слово/фраза для подписки или стоп-листа: регистр и лишние пробелы не важны."""
+    text = _WS_RE.sub(" ", str(value or "").strip()).casefold().replace("ё", "е")
+    return text
+
+
+def _news_search_text(item: dict) -> str:
+    return normalize_keyword(f"{item.get('title') or ''} {item.get('summary') or ''}")
+
+
+def is_muted_news(item: dict, muted_words: list[str]) -> bool:
+    text = _news_search_text(item)
+    if not text:
+        return False
+    for word in muted_words or []:
+        keyword = normalize_keyword(word)
+        if keyword and keyword in text:
+            return True
+    return False
+
+
+def filter_muted_news(items: list[dict], muted_words: list[str]) -> list[dict]:
+    if not muted_words:
+        return list(items)
+    return [item for item in items if not is_muted_news(item, muted_words)]
+
+
+def find_follow_word(item: dict, follows: list[str]) -> str | None:
+    text = _news_search_text(item)
+    if not text:
+        return None
+    for word in follows or []:
+        keyword = normalize_keyword(word)
+        if keyword and keyword in text:
+            return word
+    return None
+
+
+async def add_follow(chat_id: str, word: str) -> bool:
+    return await db_add_user_follow(str(chat_id), normalize_keyword(word))
+
+
+async def remove_follow(chat_id: str, word: str) -> bool:
+    return await db_remove_user_follow(str(chat_id), normalize_keyword(word))
+
+
+async def get_follows(chat_id: str) -> list[str]:
+    return await db_get_user_follows(str(chat_id))
+
+
+async def add_mute(chat_id: str, word: str) -> bool:
+    return await db_add_user_mute(str(chat_id), normalize_keyword(word))
+
+
+async def remove_mute(chat_id: str, word: str) -> bool:
+    return await db_remove_user_mute(str(chat_id), normalize_keyword(word))
+
+
+async def get_mutes(chat_id: str) -> list[str]:
+    return await db_get_user_mutes(str(chat_id))
+
+
+async def deliver_follow_matches(bot: Bot, now: datetime | None = None) -> int:
+    """Рассылает свежие новости, совпавшие с подписками на слова. Возвращает число отправленных."""
+    from keyboards import stream_news_keyboard
+
+    follows_by_chat = await db_load_all_follows()
+    if not follows_by_chat:
+        return 0
+
+    sent_total = 0
+    for chat_id, words in follows_by_chat.items():
+        try:
+            muted_words = await get_mutes(chat_id)
+            candidates = await get_auto_news(
+                chat_id, only_top_news=False, limit=200
+            )
+            sent_links = await get_sent_links(chat_id)
+            delivered_here = 0
+            for item in candidates:
+                if delivered_here >= FOLLOW_MAX_MESSAGES_PER_CHECK:
+                    break
+                link = item.get("link")
+                if not link or link in sent_links:
+                    continue
+                if is_muted_news(item, muted_words):
+                    continue
+                matched_word = find_follow_word(item, words)
+                if not matched_word:
+                    continue
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=format_follow_match(item, matched_word),
+                    parse_mode="HTML",
+                    link_preview_options=LinkPreviewOptions(is_disabled=False),
+                    reply_markup=stream_news_keyboard(link),
+                )
+                await mark_links_sent(chat_id, [link])
+                sent_links.add(link)
+                delivered_here += 1
+                sent_total += 1
+        except Exception as e:
+            logger.error(f"Ошибка рассылки совпадений для чата {chat_id}: {e}")
+    return sent_total
+
+
 def _is_quiet_time(quiet_hours: dict, now: datetime | None = None) -> bool:
     if now is None:
         current = now_msk()
@@ -370,6 +491,7 @@ async def send_auto_news(bot: Bot):
 
                     limit = preferences["max_items_per_push"]
                     sent_links = await get_sent_links(chat_id)
+                    muted_words = await get_mutes(chat_id)
 
                     if preferences["only_top_news"]:
                         candidates = await get_auto_news(
@@ -380,7 +502,12 @@ async def send_auto_news(bot: Bot):
                             chat_id, only_top_news=False, limit=30
                         )
 
-                    fresh = [item for item in candidates if item.get("link") not in sent_links][:limit]
+                    fresh = [
+                        item
+                        for item in candidates
+                        if item.get("link") not in sent_links
+                        and not is_muted_news(item, muted_words)
+                    ][:limit]
                     if not fresh:
                         logger.info(f"Авторассылка пропущена для {chat_id}: нет новых новостей")
                         await mark_auto_slot(chat_id, slot)
@@ -408,6 +535,9 @@ async def send_auto_news(bot: Bot):
                     await mark_auto_slot(chat_id, slot)
                 except Exception as e:
                     logger.error(f"Ошибка отправки в чат {chat_id}: {e}")
+
+            # Подписки на слова проверяются на каждом цикле, независимо от расписания.
+            await deliver_follow_matches(bot, now=current)
 
         except Exception as e:
             logger.error(f"Ошибка в автоотправке: {e}")

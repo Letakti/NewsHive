@@ -401,6 +401,45 @@ class AutoDeliveryCheckTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Расписание: Каждые 3 часа", text)
         self.assertIn("слот уже обработан", text)
 
+    async def test_muted_candidates_are_not_counted_as_fresh(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001", auto_delivery_enabled=True, only_top_news=True
+        )
+        await db.add_user_mute("-1001", "реклама")
+        candidates = [
+            _news(1, "Обычная новость"),
+            _news(2, "Реклама: распродажа"),
+            _news(3, "Ещё новость"),
+        ]
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)):
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "ready")
+        self.assertEqual(group["candidates_count"], 3)
+        self.assertEqual(group["fresh_count"], 2)
+        self.assertEqual(group["sample_titles"], ["Обычная новость", "Ещё новость"])
+
+    async def test_all_candidates_muted_means_no_fresh(self) -> None:
+        await db.add_bot_group("-1001")
+        await db.update_preferences(
+            "-1001", auto_delivery_enabled=True, only_top_news=True
+        )
+        await db.add_user_mute("-1001", "реклама")
+        candidates = [_news(1, "Реклама: распродажа")]
+
+        with patch.object(debug_panel, "_current_msk", return_value=_msk(12)), \
+             patch.object(parser_module, "get_auto_news", AsyncMock(return_value=candidates)):
+            report = await debug_panel.check_auto_deliveries()
+
+        group = report["groups"][0]
+        self.assertEqual(group["action"], "no_fresh")
+        self.assertEqual(group["fresh_count"], 0)
+        self.assertEqual(group["would_send_messages"], 0)
+
 
 class DebugFormattingTestCase(unittest.TestCase):
     def test_format_db_text_escapes_html(self) -> None:

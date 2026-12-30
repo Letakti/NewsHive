@@ -52,6 +52,7 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
         mark_mock=None,
         chat_ids=None,
         now=None,
+        muted_words=None,
     ):
         mark_mock = mark_mock or AsyncMock()
         slot_mock = AsyncMock()
@@ -72,11 +73,16 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
              ), \
              patch.object(parser_module, "mark_links_sent", mark_mock), \
              patch.object(parser_module, "mark_auto_slot", slot_mock), \
+             patch.object(
+                 parser_module, "get_mutes", AsyncMock(return_value=list(muted_words or []))
+             ), \
+             patch.object(parser_module, "deliver_follow_matches", AsyncMock()) as follow_mock, \
              patch.object(parser_module.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await parser_module.send_auto_news(bot)
         self.last_auto_mock = auto_mock
         self.last_slot_mock = slot_mock
+        self.last_follow_mock = follow_mock
         return mark_mock
 
     async def test_stream_mode_sends_each_item(self) -> None:
@@ -186,6 +192,48 @@ class AutoNewsTestCase(unittest.IsolatedAsyncioTestCase):
                 bot, _prefs(auto=False), general=items, chat_ids=["-1001"]
             )
 
+        self.assertEqual(bot.send_message.await_count, 0)
+
+    async def test_muted_news_is_filtered_from_delivery(self) -> None:
+        bot = AsyncMock()
+        items = [
+            _item(1),
+            {**_item(2), "title": "Реклама: скидки"},
+            _item(3),
+        ]
+        await self._run_one_iteration(
+            bot,
+            _prefs(max_items=2),
+            general=items,
+            muted_words=["реклама"],
+        )
+
+        texts = [call.kwargs["text"] for call in bot.send_message.await_args_list]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(any("Заголовок 1" in text for text in texts))
+        self.assertTrue(any("Заголовок 3" in text for text in texts))
+        self.assertFalse(any("Реклама" in text for text in texts))
+
+    async def test_muted_by_summary_is_hidden(self) -> None:
+        bot = AsyncMock()
+        items = [
+            _item(1),
+            {**_item(2), "summary": "В тексте упоминается КУРС ДОЛЛАРА"},
+        ]
+        await self._run_one_iteration(
+            bot, _prefs(max_items=5), general=items, muted_words=["курс доллара"]
+        )
+
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertIn("Заголовок 1", bot.send_message.await_args.kwargs["text"])
+
+    async def test_follow_matches_are_checked_even_if_no_auto_chats(self) -> None:
+        bot = AsyncMock()
+        await self._run_one_iteration(
+            bot, _prefs(), general=[_item(1)], chat_ids=[]
+        )
+
+        self.last_follow_mock.assert_awaited_once()
         self.assertEqual(bot.send_message.await_count, 0)
 
 

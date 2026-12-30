@@ -11,12 +11,20 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from parser import (
     AUTO_SCHEDULES,
+    KEYWORD_MAX_LEN,
+    add_follow,
+    add_mute,
     add_user_source,
+    get_follows,
+    get_mutes,
     get_preferences,
     get_user_sources,
     get_latest_news,
     get_random_news,
     get_top_news,
+    normalize_keyword,
+    remove_follow,
+    remove_mute,
     remove_user_source,
     update_preferences,
 )
@@ -155,6 +163,127 @@ async def help(message: Message):
     /top - Основные новости
     """
     await message.answer(text)
+
+def _chat_id(message: Message) -> str:
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        chat_id = message.from_user.id
+    return str(chat_id)
+
+
+def _command_argument(message: Message) -> str:
+    parts = (message.text or "").strip().split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _keyword_usage() -> str:
+    return (
+        "Использование:\n"
+        "/follow слово — следить за словом в новостях\n"
+        "/unfollow слово — убрать подписку\n"
+        "/mute слово — скрыть новости со словом из рассылки\n"
+        "/unmute слово — вернуть такие новости\n"
+        "Можно указать фразу из нескольких слов."
+    )
+
+
+def _format_keyword_list(words: list[str], limit: int = 50) -> str:
+    if not words:
+        return "  пока пусто"
+    lines = [f"• {word}" for word in words[:limit]]
+    if len(words) > limit:
+        lines.append(f"… и ещё {len(words) - limit}")
+    return "\n".join(lines)
+
+
+async def _send_keyword_lists(message: Message) -> None:
+    chat_id = _chat_id(message)
+    follows = await get_follows(chat_id)
+    mutes = await get_mutes(chat_id)
+    text = (
+        "🔔 Подписки на слова:\n"
+        f"{_format_keyword_list(follows)}\n\n"
+        "🔇 Стоп-слова (не попадают в рассылку):\n"
+        f"{_format_keyword_list(mutes)}"
+    )
+    await message.answer(text)
+
+
+async def _keyword_command(message: Message, *, action: str, kind: str) -> None:
+    raw = _command_argument(message)
+    if not raw:
+        await _send_keyword_lists(message)
+        await message.answer(_keyword_usage())
+        return
+
+    word = normalize_keyword(raw)
+    if not word or len(word) > KEYWORD_MAX_LEN or not any(ch.isalnum() for ch in word):
+        await message.answer(
+            f"❌ Слово должно быть непустым, содержать буквы или цифры "
+            f"и быть не длиннее {KEYWORD_MAX_LEN} символов."
+        )
+        return
+
+    chat_id = _chat_id(message)
+    if kind == "follow":
+        if action == "add":
+            changed = await add_follow(chat_id, word)
+            if changed:
+                await message.answer(
+                    f"✅ Подписка на слово «{word}» добавлена. "
+                    "Совпадения придут при ближайшей проверке новостей."
+                )
+            else:
+                await message.answer(f"ℹ️ Вы уже следите за словом «{word}».")
+        else:
+            changed = await remove_follow(chat_id, word)
+            if changed:
+                await message.answer(f"✅ Подписка на слово «{word}» удалена.")
+            else:
+                await message.answer(f"❌ Подписки на слово «{word}» нет.")
+        return
+
+    if action == "add":
+        changed = await add_mute(chat_id, word)
+        if changed:
+            await message.answer(
+                f"🔇 Слово «{word}» добавлено в стоп-лист: новости с ним не попадут в рассылку."
+            )
+        else:
+            await message.answer(f"ℹ️ Слово «{word}» уже в стоп-листе.")
+    else:
+        changed = await remove_mute(chat_id, word)
+        if changed:
+            await message.answer(f"🔔 Слово «{word}» убрано из стоп-листа.")
+        else:
+            await message.answer(f"❌ Слова «{word}» нет в стоп-листе.")
+
+
+@router.message(Command("follow"))
+async def follow_command(message: Message):
+    await _keyword_command(message, action="add", kind="follow")
+
+
+@router.message(Command("unfollow"))
+async def unfollow_command(message: Message):
+    await _keyword_command(message, action="remove", kind="follow")
+
+
+@router.message(Command("mute"))
+async def mute_command(message: Message):
+    await _keyword_command(message, action="add", kind="mute")
+
+
+@router.message(Command("unmute"))
+async def unmute_command(message: Message):
+    await _keyword_command(message, action="remove", kind="mute")
+
+
+@router.message(Command("follows", "subscriptions"))
+async def follows_command(message: Message):
+    await _send_keyword_lists(message)
+
 
 @router.message(Command("sources"))
 async def handle_sources_command(message: Message):

@@ -33,6 +33,28 @@ SCHEMA_MIGRATIONS = (
             "ALTER TABLE user_preferences ADD COLUMN last_auto_slot TEXT",
         ),
     ),
+    (
+        3,
+        "keyword_follows_and_mutes",
+        (
+            """
+            CREATE TABLE IF NOT EXISTS user_follows (
+                user_id TEXT NOT NULL,
+                word TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (user_id, word)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_mutes (
+                user_id TEXT NOT NULL,
+                word TEXT NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (user_id, word)
+            )
+            """,
+        ),
+    ),
 )
 
 SCHEMA_STATEMENTS = (
@@ -352,6 +374,81 @@ async def set_auto_slot(chat_id: str, slot: str | None) -> None:
         "UPDATE user_preferences SET last_auto_slot = ? WHERE user_id = ?",
         (slot, str(chat_id)),
     )
+
+
+async def _add_keyword(table: str, user_id: str, word: str) -> bool:
+    rowcount = await _execute_write(
+        f"INSERT INTO {table} (user_id, word, created_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(user_id, word) DO NOTHING",
+        (str(user_id), word, _utc_now()),
+    )
+    return rowcount > 0
+
+
+async def _remove_keyword(table: str, user_id: str, word: str) -> bool:
+    rowcount = await _execute_write(
+        f"DELETE FROM {table} WHERE user_id = ? AND word = ?",
+        (str(user_id), word),
+    )
+    return rowcount > 0
+
+
+async def _get_keywords(table: str, user_id: str) -> list[str]:
+    query = f"SELECT word FROM {table} WHERE user_id = ? ORDER BY created_at, word"
+    params = (str(user_id),)
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query, params)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, params, exc)
+        return []
+    return [row[0] for row in rows]
+
+
+async def add_user_follow(user_id: str, word: str) -> bool:
+    return await _add_keyword("user_follows", user_id, word)
+
+
+async def remove_user_follow(user_id: str, word: str) -> bool:
+    return await _remove_keyword("user_follows", user_id, word)
+
+
+async def get_user_follows(user_id: str) -> list[str]:
+    return await _get_keywords("user_follows", user_id)
+
+
+async def load_all_follows() -> dict[str, list[str]]:
+    query = "SELECT user_id, word FROM user_follows ORDER BY user_id, created_at, word"
+    try:
+        async with _DB_SEMAPHORE:
+            conn = await _connect()
+            try:
+                rows = await (await conn.execute(query)).fetchall()
+            finally:
+                await conn.close()
+    except sqlite3.Error as exc:
+        _log_db_error(query, (), exc)
+        return {}
+    result: dict[str, list[str]] = {}
+    for user_id, word in rows:
+        result.setdefault(str(user_id), []).append(word)
+    return result
+
+
+async def add_user_mute(user_id: str, word: str) -> bool:
+    return await _add_keyword("user_mutes", user_id, word)
+
+
+async def remove_user_mute(user_id: str, word: str) -> bool:
+    return await _remove_keyword("user_mutes", user_id, word)
+
+
+async def get_user_mutes(user_id: str) -> list[str]:
+    return await _get_keywords("user_mutes", user_id)
 
 
 async def get_auto_delivery_chat_ids() -> list[str]:

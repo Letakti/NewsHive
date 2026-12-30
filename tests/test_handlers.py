@@ -6,8 +6,9 @@ import handlers
 
 
 class FakeMessage:
-    def __init__(self, user_id: int = 1, text: str = "") -> None:
+    def __init__(self, user_id: int = 1, text: str = "", chat_id: int | None = None) -> None:
         self.from_user = SimpleNamespace(id=user_id)
+        self.chat = SimpleNamespace(id=user_id if chat_id is None else chat_id)
         self.text = text
         self.answers: list[tuple[str, dict]] = []
 
@@ -271,6 +272,110 @@ class HandlersTestCase(unittest.IsolatedAsyncioTestCase):
 
         message.delete.assert_awaited_once_with()
         callback.answer.assert_awaited_once_with("Скрыто")
+
+
+class KeywordCommandsTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_follow_adds_normalized_word(self) -> None:
+        message = FakeMessage(user_id=7, text="/follow  Курс   ДОЛЛАРА ")
+        with patch.object(handlers, "add_follow", AsyncMock(return_value=True)) as add_mock:
+            await handlers.follow_command(message)
+
+        add_mock.assert_awaited_once_with("7", "курс доллара")
+        self.assertEqual(len(message.answers), 1)
+        self.assertIn("Подписка на слово «курс доллара» добавлена", message.answers[0][0])
+
+    async def test_follow_duplicate_reports_existing(self) -> None:
+        message = FakeMessage(user_id=7, text="/follow выборы")
+        with patch.object(handlers, "add_follow", AsyncMock(return_value=False)):
+            await handlers.follow_command(message)
+
+        self.assertIn("уже следите", message.answers[0][0])
+
+    async def test_follow_uses_chat_id_for_groups(self) -> None:
+        message = FakeMessage(user_id=7, text="/follow выборы", chat_id=-1001)
+        with patch.object(handlers, "add_follow", AsyncMock(return_value=True)) as add_mock:
+            await handlers.follow_command(message)
+
+        add_mock.assert_awaited_once_with("-1001", "выборы")
+
+    async def test_follow_rejects_empty_and_too_long_word(self) -> None:
+        long_message = FakeMessage(
+            user_id=7, text="/follow " + "а" * (handlers.KEYWORD_MAX_LEN + 1)
+        )
+        empty_message = FakeMessage(user_id=7, text="/follow !!!")
+        with patch.object(handlers, "add_follow", AsyncMock()) as add_mock:
+            await handlers.follow_command(long_message)
+            await handlers.follow_command(empty_message)
+
+        add_mock.assert_not_awaited()
+        self.assertIn("не длиннее", long_message.answers[0][0])
+        self.assertIn("непустым", empty_message.answers[0][0])
+
+    async def test_unfollow_removes_word(self) -> None:
+        message = FakeMessage(user_id=7, text="/unfollow Выборы")
+        with patch.object(handlers, "remove_follow", AsyncMock(return_value=True)) as remove_mock:
+            await handlers.unfollow_command(message)
+
+        remove_mock.assert_awaited_once_with("7", "выборы")
+        self.assertIn("Подписка на слово «выборы» удалена", message.answers[0][0])
+
+    async def test_unfollow_missing_word(self) -> None:
+        message = FakeMessage(user_id=7, text="/unfollow футбол")
+        with patch.object(handlers, "remove_follow", AsyncMock(return_value=False)):
+            await handlers.unfollow_command(message)
+
+        self.assertIn("Подписки на слово «футбол» нет", message.answers[0][0])
+
+    async def test_mute_and_unmute(self) -> None:
+        mute_message = FakeMessage(user_id=7, text="/mute Реклама")
+        with patch.object(handlers, "add_mute", AsyncMock(return_value=True)) as add_mock:
+            await handlers.mute_command(mute_message)
+
+        add_mock.assert_awaited_once_with("7", "реклама")
+        self.assertIn("добавлено в стоп-лист", mute_message.answers[0][0])
+
+        duplicate = FakeMessage(user_id=7, text="/mute реклама")
+        with patch.object(handlers, "add_mute", AsyncMock(return_value=False)):
+            await handlers.mute_command(duplicate)
+        self.assertIn("уже в стоп-листе", duplicate.answers[0][0])
+
+        unmute_message = FakeMessage(user_id=7, text="/unmute Реклама")
+        with patch.object(
+            handlers, "remove_mute", AsyncMock(return_value=True)
+        ) as remove_mock:
+            await handlers.unmute_command(unmute_message)
+        remove_mock.assert_awaited_once_with("7", "реклама")
+        self.assertIn("убрано из стоп-листа", unmute_message.answers[0][0])
+
+        missing = FakeMessage(user_id=7, text="/unmute реклама")
+        with patch.object(handlers, "remove_mute", AsyncMock(return_value=False)):
+            await handlers.unmute_command(missing)
+        self.assertIn("нет в стоп-листе", missing.answers[0][0])
+
+    async def test_follows_command_lists_both_lists(self) -> None:
+        message = FakeMessage(user_id=7, text="/follows")
+        with patch.object(
+            handlers, "get_follows", AsyncMock(return_value=["выборы", "курс доллара"])
+        ), patch.object(handlers, "get_mutes", AsyncMock(return_value=["реклама"])):
+            await handlers.follows_command(message)
+
+        text = message.answers[0][0]
+        self.assertIn("Подписки на слова:", text)
+        self.assertIn("• выборы", text)
+        self.assertIn("• курс доллара", text)
+        self.assertIn("Стоп-слова", text)
+        self.assertIn("• реклама", text)
+
+    async def test_keyword_command_without_argument_shows_lists_and_usage(self) -> None:
+        message = FakeMessage(user_id=7, text="/follow")
+        with patch.object(handlers, "get_follows", AsyncMock(return_value=[])), patch.object(
+            handlers, "get_mutes", AsyncMock(return_value=[])
+        ):
+            await handlers.follow_command(message)
+
+        self.assertEqual(len(message.answers), 2)
+        self.assertIn("пока пусто", message.answers[0][0])
+        self.assertIn("/follow слово", message.answers[1][0])
 
 
 class FakeCallback:

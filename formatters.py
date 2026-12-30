@@ -133,6 +133,14 @@ def format_stream_news(item: dict) -> str:
     return "\n\n".join(blocks)[:MAX_MESSAGE_LEN]
 
 
+def format_follow_match(item: dict, word: str) -> str:
+    """Сообщение о совпадении по подписке на слово: шапка + обычная карточка новости."""
+    safe_word = _escape_truncated(_one_line(word), 100)
+    header = f"🔔 <b>Совпадение по слову «{safe_word}»</b>"
+    body = format_stream_news(item)
+    return f"{header}\n\n{body}"[:MAX_MESSAGE_LEN]
+
+
 def _fit_bullet_line(title, link, max_len: int) -> str:
     title_text = _one_line(title) or "Без названия"
     link_text = _safe_url(link)

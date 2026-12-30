@@ -172,10 +172,51 @@ class DbOperationsTestCase(unittest.IsolatedAsyncioTestCase):
                 }
             finally:
                 conn.close()
-            self.assertEqual(versions, [1, 2])
+            self.assertEqual(versions, [1, 2, 3])
             self.assertIn("auto_delivery_enabled", columns)
             self.assertIn("auto_schedule", columns)
             self.assertIn("last_auto_slot", columns)
+
+            conn = sqlite3.connect(old_path)
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+            self.assertIn("user_follows", tables)
+            self.assertIn("user_mutes", tables)
+
+    async def test_follows_and_mutes_are_isolated_per_chat(self) -> None:
+        self.assertEqual(await db.get_user_follows("1"), [])
+        self.assertEqual(await db.get_user_mutes("1"), [])
+        self.assertEqual(await db.load_all_follows(), {})
+
+        self.assertTrue(await db.add_user_follow("1", "выборы"))
+        self.assertFalse(await db.add_user_follow("1", "выборы"))
+        self.assertTrue(await db.add_user_follow("1", "курс доллара"))
+        self.assertTrue(await db.add_user_follow("2", "погода"))
+        self.assertTrue(await db.add_user_mute("1", "реклама"))
+        self.assertFalse(await db.add_user_mute("1", "реклама"))
+
+        self.assertEqual(await db.get_user_follows("1"), ["выборы", "курс доллара"])
+        self.assertEqual(await db.get_user_follows("2"), ["погода"])
+        self.assertEqual(
+            await db.load_all_follows(),
+            {"1": ["выборы", "курс доллара"], "2": ["погода"]},
+        )
+        self.assertEqual(await db.get_user_mutes("1"), ["реклама"])
+        self.assertEqual(await db.get_user_mutes("2"), [])
+
+        self.assertTrue(await db.remove_user_follow("1", "выборы"))
+        self.assertFalse(await db.remove_user_follow("1", "выборы"))
+        self.assertTrue(await db.remove_user_mute("1", "реклама"))
+        self.assertFalse(await db.remove_user_mute("1", "реклама"))
+        self.assertEqual(await db.get_user_follows("1"), ["курс доллара"])
+        self.assertEqual(await db.get_user_mutes("1"), [])
 
     async def test_update_preferences_isolated_between_users(self) -> None:
         await db.update_preferences("1", delivery_mode="digest")

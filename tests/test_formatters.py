@@ -222,6 +222,24 @@ class GroupedFormatTests(unittest.TestCase):
         self.assertNotIn("<a href=", text)
         self.assertEqual(text.count("<b>"), text.count("</b>"))
 
+    def test_follow_match_escapes_word_and_keeps_news_format(self) -> None:
+        item = _item(1, title="Курс доллара <вырос>", summary="Описание")
+        text = formatters.format_follow_match(item, "<b>курс</b> & доллара")
+
+        self.assertTrue(text.startswith("🔔 <b>Совпадение по слову «"))
+        self.assertIn("&lt;b&gt;курс&lt;/b&gt; &amp; доллара", text)
+        self.assertNotIn("<b>курс</b>", text)
+        self.assertIn("Курс доллара &lt;вырос&gt;", text)
+        self.assertIn("Описание", text)
+        self.assertIn("Lenta.ru · 14:35", text)
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
+    def test_follow_match_handles_empty_word_and_long_item(self) -> None:
+        item = _item(1, title="Т" * 1000, summary="О" * 1000)
+        text = formatters.format_follow_match(item, "")
+        self.assertTrue(text.startswith("🔔 <b>Совпадение по слову «»</b>"))
+        self.assertLessEqual(len(text), formatters.MAX_MESSAGE_LEN)
+
     def test_digest_empty_items_returns_empty_list(self) -> None:
         self.assertEqual(formatters.format_digest_messages([], "Дайджест"), [])
 

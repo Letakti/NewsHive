@@ -183,6 +183,7 @@ async def check_auto_deliveries() -> dict:
         current_auto_slot,
         get_auto_news,
         get_preferences,
+        is_muted_news,
     )
 
     current = _current_msk()
@@ -243,8 +244,12 @@ async def check_auto_deliveries() -> dict:
                     )
                 candidates = candidates or []
                 sent_links = await db.get_sent_links(chat_id)
+                muted_words = await db.get_user_mutes(chat_id)
                 fresh = [
-                    item for item in candidates if item.get("link") not in sent_links
+                    item
+                    for item in candidates
+                    if item.get("link") not in sent_links
+                    and not is_muted_news(item, muted_words)
                 ][:limit]
 
                 entry["candidates_count"] = len(candidates)
